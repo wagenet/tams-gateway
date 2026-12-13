@@ -22,6 +22,7 @@
 // surviving segment as a live reference, so the batch's own segments must be
 // gone before its objects are checked.
 
+import { invalidateLiveEdge } from './liveEdge';
 import { MangoSelector } from 'nano';
 import { segmentsClient, flowsClient } from '../../db/client';
 import { deleteMaxSegmentDuration } from './segmentLookback';
@@ -99,6 +100,8 @@ export const performDeletion = async (
         }))
       })
     );
+
+    invalidateLiveEdge(doc.flow_id);
 
     // 2) Reclaim THIS batch's now-unreferenced objects, before fetching the next
     //    batch. The batch's segments are already deleted (step 1), so they no

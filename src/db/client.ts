@@ -6,6 +6,8 @@ import { DBSource } from './schemas/sources/Source';
 import { DBSegment } from './schemas/segments/Segments';
 import { DBWebhook } from './schemas/webhooks/Webhook';
 import { DBDeletionRequest } from './schemas/deletion-requests/DeletionRequest';
+import { SEGMENTS_TS_END_INDEX } from './indexes';
+import { redactUrl } from '../utils/redactUrl';
 
 const url = new URL(process.env.DB_URL || 'http://localhost:8000');
 url.username = process.env.DB_USERNAME || '';
@@ -80,7 +82,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // gateway works against a fresh CouchDB and stays stateless. Retries with a
 // fixed backoff so the gateway tolerates CouchDB coming up after it does.
 export const initDatabases = async (retries = 5, delayMs = 2000) => {
-  Logger.black('Database: ' + url.toString());
+  Logger.black('Database: ' + redactUrl(url));
   for (let attempt = 1; ; attempt++) {
     try {
       await createDbIfMissing('flows');
@@ -94,6 +96,12 @@ export const initDatabases = async (retries = 5, delayMs = 2000) => {
         index: { fields: ['flow_id', 'ts_start'] },
         ddoc: SEGMENTS_INDEX.ddoc,
         name: SEGMENTS_INDEX.name,
+        type: 'json'
+      });
+      await segmentsClient.createIndex({
+        index: { fields: ['flow_id', 'ts_end'] },
+        ddoc: SEGMENTS_TS_END_INDEX.ddoc,
+        name: SEGMENTS_TS_END_INDEX.name,
         type: 'json'
       });
       await segmentsClient.createIndex({

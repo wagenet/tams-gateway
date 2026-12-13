@@ -21,7 +21,12 @@ vi.mock('../../utils/createS3URL', () => ({
   default: vi.fn(async () => 'https://s3.example/signed')
 }));
 
-import { segmentsClient, segmentMetaClient } from '../../../db/client';
+import {
+  segmentsClient,
+  segmentMetaClient,
+  webhooksClient
+} from '../../../db/client';
+import { invalidateWebhookCache } from '../../utils/notifyWebhooks';
 import postSegments from './postSegments';
 import listSegments from './listSegments';
 
@@ -34,6 +39,37 @@ const mockClient = segmentsClient as unknown as {
 };
 
 const mockFlows = segmentMetaClient as unknown as { get: Mock; insert: Mock };
+// A timerange with a start makes two find calls: first a lookup of the first
+// segment that ends after the window start (it asks for `fields`), then the main
+// query. This answers both: `lookupTsStart` is the ts_start the lookup finds (null
+// when no segment ends after the window start) and `docs` are the main query rows.
+const mockWindowFind = (
+  opts: { lookupTsStart?: string | null; docs?: unknown[] } = {}
+) => {
+  const lookup =
+    opts.lookupTsStart === undefined
+      ? '00000000000000000000'
+      : opts.lookupTsStart;
+  mockClient.find.mockImplementation(async (q: { fields?: string[] }) =>
+    q.fields
+      ? { docs: lookup === null ? [] : [{ ts_start: lookup }] }
+      : { docs: opts.docs ?? [] }
+  );
+};
+const tsKey = (sec: number) =>
+  (BigInt(sec) * 1_000_000_000n).toString().padStart(20, '0');
+
+type FindQuery = {
+  selector: Record<string, unknown>;
+  sort?: unknown;
+  limit?: number;
+  fields?: string[];
+  use_index?: string[];
+};
+const findCalls = () =>
+  mockClient.find.mock.calls.map((c) => c[0] as FindQuery);
+const lookupQuery = () => findCalls().find((q) => q.fields);
+const mainQuery = () => findCalls().find((q) => !q.fields) as FindQuery;
 
 // An _all_docs (list with keys) response. By default every requested id is
 // absent (a not_found error row with no value), so the handler inserts without
@@ -90,9 +126,104 @@ const mockFlow = (maxSec?: number) => {
 };
 
 describe('postSegments', () => {
+  it('replies without waiting for a slow webhook', async () => {
+    invalidateWebhookCache();
+    const find = webhooksClient.find as unknown as Mock;
+    find.mockResolvedValueOnce({
+      docs: [
+        {
+          id: 'wh-1',
+          url: 'https://hook.example.com/x',
+          events: ['flows/segments_added'],
+          status: 'started'
+        }
+      ]
+    });
+    // The subscriber answers only when told; the POST must complete before.
+    let answer!: () => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve({ ok: true, status: 200 });
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const id = 'flow-1:00000000000000000000:bucket/obj-1';
+      mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+      });
+      expect(res.statusCode).toBe(201);
+      // Delivery was still started, just not awaited.
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      // Let the delivery finish so close() (which now drains it) returns.
+      answer();
+      await app.close();
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWebhookCache();
+    }
+  });
+
+  it('shutdown waits for an in-flight webhook delivery', async () => {
+    invalidateWebhookCache();
+    const find = webhooksClient.find as unknown as Mock;
+    find.mockResolvedValueOnce({
+      docs: [
+        {
+          id: 'wh-1',
+          url: 'https://hook.example.com/x',
+          events: ['flows/segments_added'],
+          status: 'started'
+        }
+      ]
+    });
+    let finish!: () => void;
+    let delivered = false;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          finish = () => {
+            delivered = true;
+            resolve({ ok: true, status: 200 });
+          };
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const id = 'flow-1:00000000000000000000:bucket/obj-1';
+      mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+      });
+      expect(res.statusCode).toBe(201);
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+      let closed = false;
+      const closing = app.close().then(() => {
+        closed = true;
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      // close() is still waiting for the delivery.
+      expect(closed).toBe(false);
+      finish();
+      await closing;
+      expect(delivered).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWebhookCache();
+    }
+  });
+
   it('upserts a new segment with derived flow_id and keys', async () => {
     const id = 'flow-1:00000000000000000000:bucket/obj-1';
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
     mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
 
     const app = buildApp(postSegments);
@@ -103,7 +234,8 @@ describe('postSegments', () => {
     });
 
     expect(res.statusCode).toBe(201);
-    // One bulk write, not a per-segment insert loop.
+    // One bulk write and no rev lookup, not a per-segment insert loop.
+    expect(mockClient.fetchRevs).not.toHaveBeenCalled();
     expect(mockClient.bulk).toHaveBeenCalledTimes(1);
     expect(mockClient.insert).not.toHaveBeenCalled();
     const docs = mockClient.bulk.mock.calls[0][0].docs;
@@ -121,10 +253,14 @@ describe('postSegments', () => {
 
   it('reuses the revision when the segment already exists (re-post upserts)', async () => {
     const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id, error: 'conflict', reason: 'Document update conflict.' }
+      ])
+      .mockResolvedValueOnce([{ id, rev: '3-def' }]);
     mockClient.fetchRevs.mockResolvedValue(
       allDocsResponse([id], { [id]: { rev: '2-abc' } })
     );
-    mockClient.bulk.mockResolvedValue([{ id, rev: '3-def' }]);
 
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -134,9 +270,13 @@ describe('postSegments', () => {
     });
 
     expect(res.statusCode).toBe(201);
-    // The current rev from _all_docs is carried into the bulk doc so the
-    // re-post upserts rather than conflicting.
-    expect(mockClient.bulk.mock.calls[0][0].docs[0]._rev).toBe('2-abc');
+    // The first write conflicts; the current rev is fetched for that doc only
+    // and carried into one retry, so the re-post upserts as before.
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    expect(mockClient.bulk.mock.calls[0][0].docs[0]._rev).toBeUndefined();
+    expect(mockClient.fetchRevs).toHaveBeenCalledTimes(1);
+    expect(mockClient.fetchRevs.mock.calls[0][0].keys).toEqual([id]);
+    expect(mockClient.bulk.mock.calls[1][0].docs[0]._rev).toBe('2-abc');
     await app.close();
   });
 
@@ -145,10 +285,14 @@ describe('postSegments', () => {
     // _all_docs returns the tombstone row for a deleted id: value carries the
     // rev and deleted: true. A plain GET would have 404'd, dropping the rev and
     // forcing a conflict on insert.
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id, error: 'conflict', reason: 'Document update conflict.' }
+      ])
+      .mockResolvedValueOnce([{ id, rev: '6-recreated' }]);
     mockClient.fetchRevs.mockResolvedValue(
       allDocsResponse([id], { [id]: { rev: '5-deleted', deleted: true } })
     );
-    mockClient.bulk.mockResolvedValue([{ id, rev: '6-recreated' }]);
 
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -159,7 +303,24 @@ describe('postSegments', () => {
 
     expect(res.statusCode).toBe(201);
     // The tombstone rev is carried so CouchDB resurrects the doc instead of 409.
-    expect(mockClient.bulk.mock.calls[0][0].docs[0]._rev).toBe('5-deleted');
+    expect(mockClient.bulk.mock.calls[1][0].docs[0]._rev).toBe('5-deleted');
+    await app.close();
+  });
+
+  it('stores a registered_at write time and reports Server-Timing', async () => {
+    const before = Date.now();
+    mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(201);
+    const doc = mockClient.bulk.mock.calls[0][0].docs[0];
+    expect(doc.registered_at).toBeGreaterThanOrEqual(before);
+    expect(doc.registered_at).toBeLessThanOrEqual(Date.now());
+    expect(res.headers['server-timing']).toMatch(/^bulk;dur=\d/);
     await app.close();
   });
 
@@ -182,8 +343,9 @@ describe('postSegments', () => {
       'flow-1:00000000000000000000:bucket/obj-1',
       'flow-1:00000000010000000000:bucket/obj-2'
     ];
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse(ids));
     mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
+    // The flow already has a recorded maximum, so no first-registration scan.
+    mockFlow(10);
 
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -197,10 +359,15 @@ describe('postSegments', () => {
 
     expect(res.statusCode).toBe(201);
     expect(res.body).toBe('');
-    // Two segments, still exactly one round-trip each for read and write.
-    expect(mockClient.fetchRevs).toHaveBeenCalledTimes(1);
+    // Fresh segments: one segments write, no segments read, no rev lookup.
+    expect(mockClient.fetchRevs).not.toHaveBeenCalled();
     expect(mockClient.bulk).toHaveBeenCalledTimes(1);
-    expect(mockClient.fetchRevs.mock.calls[0][0].keys).toEqual(ids);
+    expect(mockClient.get).not.toHaveBeenCalled();
+    expect(mockClient.insert).not.toHaveBeenCalled();
+    expect(mockClient.find).not.toHaveBeenCalled();
+    expect(
+      mockClient.bulk.mock.calls[0][0].docs.map((d: { _id: string }) => d._id)
+    ).toEqual(ids);
     expect(mockClient.bulk.mock.calls[0][0].docs).toHaveLength(2);
     await app.close();
   });
@@ -210,13 +377,20 @@ describe('postSegments', () => {
       'flow-1:00000000000000000000:bucket/obj-1',
       'flow-1:00000000010000000000:bucket/obj-2'
     ];
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse(ids));
     // First doc conflicts, second succeeds. Per-doc bulk errors map to
     // failed_segments while the batch as a whole still resolves.
-    mockClient.bulk.mockResolvedValue([
-      { id: ids[0], error: 'conflict', reason: 'Document update conflict.' },
-      { id: ids[1], rev: '1-ok' }
-    ]);
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id: ids[0], error: 'conflict', reason: 'Document update conflict.' },
+        { id: ids[1], rev: '1-ok' }
+      ])
+      // The conflicting doc is retried once; it conflicts again and fails.
+      .mockResolvedValueOnce([
+        { id: ids[0], error: 'conflict', reason: 'Document update conflict.' }
+      ]);
+    mockClient.fetchRevs.mockResolvedValue(
+      allDocsResponse([ids[0]], { [ids[0]]: { rev: '2-abc' } })
+    );
 
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -235,12 +409,61 @@ describe('postSegments', () => {
     expect(body.failed_segments[0].error.summary).toBe(
       'Document update conflict.'
     );
+    // Only the conflicting doc was looked up and retried.
+    expect(mockClient.fetchRevs.mock.calls[0][0].keys).toEqual([ids[0]]);
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    expect(mockClient.bulk.mock.calls[1][0].docs).toHaveLength(1);
+    await app.close();
+  });
+
+  it('retries a conflicting doc once without a rev when no rev row exists', async () => {
+    const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id, error: 'conflict', reason: 'Document update conflict.' }
+      ])
+      .mockResolvedValueOnce([{ id, rev: '1-new' }]);
+    // The doc vanished between the write and the rev lookup: not_found row.
+    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    expect(mockClient.bulk.mock.calls[1][0].docs[0]._rev).toBeUndefined();
+    await app.close();
+  });
+
+  it('reports the real error when the rev-less retry still conflicts', async () => {
+    const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    const conflict = [
+      { id, error: 'conflict', reason: 'Document update conflict.' }
+    ];
+    mockClient.bulk
+      .mockResolvedValueOnce(conflict)
+      .mockResolvedValueOnce(conflict);
+    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().failed_segments[0].error.summary).toBe(
+      'Document update conflict.'
+    );
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
     await app.close();
   });
 
   it('fails only the bad timerange and bulk-writes the rest', async () => {
     const goodId = 'flow-1:00000000000000000000:bucket/obj-1';
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([goodId]));
     mockClient.bulk.mockResolvedValue([{ id: goodId, rev: '1-ok' }]);
 
     const app = buildApp(postSegments);
@@ -270,8 +493,6 @@ describe('postSegments', () => {
   });
 
   it('fails the whole batch with 200 when the bulk write throws after retries', async () => {
-    const id = 'flow-1:00000000000000000000:bucket/obj-1';
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
     mockClient.bulk.mockRejectedValue(new Error('service unavailable'));
 
     const app = buildApp(postSegments);
@@ -292,7 +513,8 @@ describe('postSegments', () => {
 
 describe('listSegments', () => {
   it('queries by flow_id and overlap bounds and presigns get_urls', async () => {
-    mockClient.find.mockResolvedValue({
+    mockWindowFind({
+      lookupTsStart: '00000000004000000000',
       docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
     });
 
@@ -303,9 +525,13 @@ describe('listSegments', () => {
     });
 
     expect(res.statusCode).toBe(200);
-    const selector = mockClient.find.mock.calls[0][0].selector;
+    const selector = mainQuery().selector;
     expect(selector.flow_id).toBe('flow-1');
-    expect(selector.ts_start).toEqual({ $lt: '00000000015000000000' });
+    // Upper bound from the window end, lower bound from the lookup.
+    expect(selector.ts_start).toEqual({
+      $lt: '00000000015000000000',
+      $gte: '00000000004000000000'
+    });
     expect(selector.ts_end).toEqual({ $gt: '00000000005000000000' });
 
     const body = res.json();
@@ -313,8 +539,31 @@ describe('listSegments', () => {
     await app.close();
   });
 
+  it('reports step timings and never exposes registered_at', async () => {
+    mockWindowFind({
+      docs: [
+        {
+          object_id: 'bucket/obj-1',
+          timerange: '[0:0_10:0)',
+          registered_at: Date.now() - 50
+        }
+      ]
+    });
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['server-timing']).toMatch(
+      /^window;dur=[\d.]+, find;dur=[\d.]+, sign;dur=[\d.]+$/
+    );
+    expect(JSON.stringify(res.json())).not.toContain('registered_at');
+    await app.close();
+  });
+
   it('uses $lte on ts_start for an inclusive-end query', async () => {
-    mockClient.find.mockResolvedValue({ docs: [] });
+    mockWindowFind();
 
     const app = buildApp(listSegments);
     const res = await app.inject({
@@ -323,15 +572,18 @@ describe('listSegments', () => {
     });
 
     expect(res.statusCode).toBe(200);
-    const selector = mockClient.find.mock.calls[0][0].selector;
+    const selector = mainQuery().selector;
     // Inclusive end => a segment beginning exactly at 15:0 must match.
-    expect(selector.ts_start).toEqual({ $lte: '00000000015000000000' });
+    expect(selector.ts_start).toEqual({
+      $lte: '00000000015000000000',
+      $gte: '00000000000000000000'
+    });
     expect(selector.ts_end).toEqual({ $gt: '00000000005000000000' });
     await app.close();
   });
 
   it('treats an instant query [t] as ts_start <= t and ts_end > t', async () => {
-    mockClient.find.mockResolvedValue({ docs: [] });
+    mockWindowFind();
 
     const app = buildApp(listSegments);
     const res = await app.inject({
@@ -340,15 +592,18 @@ describe('listSegments', () => {
     });
 
     expect(res.statusCode).toBe(200);
-    const selector = mockClient.find.mock.calls[0][0].selector;
+    const selector = mainQuery().selector;
     // A segment starting exactly at 10:0 (ts_start == 10:0) must match.
-    expect(selector.ts_start).toEqual({ $lte: '00000000010000000000' });
+    expect(selector.ts_start).toEqual({
+      $lte: '00000000010000000000',
+      $gte: '00000000000000000000'
+    });
     expect(selector.ts_end).toEqual({ $gt: '00000000010000000000' });
     await app.close();
   });
 
   it('keeps $lt for an exclusive-end query (no regression)', async () => {
-    mockClient.find.mockResolvedValue({ docs: [] });
+    mockWindowFind();
 
     const app = buildApp(listSegments);
     const res = await app.inject({
@@ -357,14 +612,17 @@ describe('listSegments', () => {
     });
 
     expect(res.statusCode).toBe(200);
-    const selector = mockClient.find.mock.calls[0][0].selector;
-    expect(selector.ts_start).toEqual({ $lt: '00000000015000000000' });
+    const selector = mainQuery().selector;
+    expect(selector.ts_start).toEqual({
+      $lt: '00000000015000000000',
+      $gte: '00000000000000000000'
+    });
     expect(selector.ts_end).toEqual({ $gt: '00000000005000000000' });
     await app.close();
   });
 
   it('omits the open side for half-open queries', async () => {
-    mockClient.find.mockResolvedValue({ docs: [] });
+    mockWindowFind({ lookupTsStart: '00000000010000000000' });
 
     const app = buildApp(listSegments);
     const resStart = await app.inject({
@@ -372,20 +630,23 @@ describe('listSegments', () => {
       url: '/flows/flow-1/segments?timerange=[10:0_'
     });
     expect(resStart.statusCode).toBe(200);
-    const openEnd = mockClient.find.mock.calls[0][0].selector;
-    expect(openEnd.ts_start).toBeUndefined();
+    const openEnd = mainQuery().selector;
+    // No end: no upper bound on ts_start, only the lower one the lookup found.
+    expect(openEnd.ts_start).toEqual({ $gte: '00000000010000000000' });
     expect(openEnd.ts_end).toEqual({ $gt: '00000000010000000000' });
 
     vi.clearAllMocks();
-    mockClient.find.mockResolvedValue({ docs: [] });
+    mockWindowFind();
     const resEnd = await app.inject({
       method: 'GET',
       url: '/flows/flow-1/segments?timerange=_15:0)'
     });
     expect(resEnd.statusCode).toBe(200);
-    const openStart = mockClient.find.mock.calls[0][0].selector;
+    const openStart = mainQuery().selector;
     expect(openStart.ts_start).toEqual({ $lt: '00000000015000000000' });
     expect(openStart.ts_end).toBeUndefined();
+    // No start: nothing to look up, a single query as before.
+    expect(mockClient.find).toHaveBeenCalledTimes(1);
     await app.close();
   });
 
@@ -411,7 +672,7 @@ describe('listSegments', () => {
     });
 
     expect(res.statusCode).toBe(200);
-    expect(mockClient.find.mock.calls[0][0].selector).toEqual({
+    expect(mainQuery().selector).toEqual({
       flow_id: 'flow-1'
     });
     await app.close();
@@ -435,6 +696,8 @@ describe('listSegments', () => {
   });
 
   it('sorts descending for reverse_order=true (newest first, enables span discovery)', async () => {
+    // The plain CouchDB path; the in-memory live edge has its own tests.
+    process.env.SEGMENT_LIVE_CACHE = 'false';
     mockClient.find.mockResolvedValue({ docs: [] });
 
     const app = buildApp(listSegments);
@@ -442,6 +705,7 @@ describe('listSegments', () => {
       method: 'GET',
       url: '/flows/flow-1/segments?reverse_order=true&limit=1'
     });
+    delete process.env.SEGMENT_LIVE_CACHE;
 
     expect(res.statusCode).toBe(200);
     expect(mockClient.find.mock.calls[0][0].sort).toEqual([
@@ -467,9 +731,6 @@ describe('listSegments paging', () => {
       ts_end: endNs.toString().padStart(20, '0')
     };
   };
-  const tsKey = (sec: number) =>
-    (BigInt(sec) * 1_000_000_000n).toString().padStart(20, '0');
-
   it('always returns the paging headers', async () => {
     mockClient.find.mockResolvedValue({ docs: [docAt(0)] });
 
@@ -514,6 +775,36 @@ describe('listSegments paging', () => {
     await app.close();
   });
 
+  it('rejects a non-numeric page cursor with 400 and runs no query', async () => {
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[0:0_100:0)&reverse_order=true&page=~'
+    });
+
+    // Schema validation rejects the cursor before the handler runs, so CouchDB
+    // is never asked with a contradictory ts_start range (#139). The wire body
+    // ({ code, message }) is shaped by the global error handler, as for every
+    // other querystring validation 400; see the malformed-timerange tests.
+    expect(res.statusCode).toBe(400);
+    expect(mockClient.find).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('rejects a page cursor the gateway could not have issued (not 20 digits)', async () => {
+    const app = buildApp(listSegments);
+    // A short numeric string is not a key toKey ever emits (keys are always
+    // zero-padded to 20 digits), so it is rejected like any other foreign cursor.
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?page=123'
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(mockClient.find).not.toHaveBeenCalled();
+    await app.close();
+  });
+
   it('applies the page cursor as an inclusive lower bound when ascending', async () => {
     mockClient.find.mockResolvedValue({ docs: [] });
     const cursor = '00000000000000000010';
@@ -525,7 +816,7 @@ describe('listSegments paging', () => {
     });
 
     expect(res.statusCode).toBe(200);
-    expect(mockClient.find.mock.calls[0][0].selector.ts_start).toEqual({
+    expect(mainQuery().selector.ts_start).toEqual({
       $gte: cursor
     });
     await app.close();
@@ -542,15 +833,16 @@ describe('listSegments paging', () => {
     });
 
     expect(res.statusCode).toBe(200);
-    expect(mockClient.find.mock.calls[0][0].selector.ts_start).toEqual({
+    expect(mainQuery().selector.ts_start).toEqual({
       $lte: cursor
     });
     await app.close();
   });
 
   it('merges the page cursor with an existing timerange bound on ts_start', async () => {
-    mockClient.find.mockResolvedValue({ docs: [] });
-    const cursor = '00000000000000000010';
+    // The window starts at 5 s; the first segment that ends after it starts at 4 s.
+    mockWindowFind({ lookupTsStart: tsKey(4) });
+    const cursor = tsKey(10);
 
     const app = buildApp(listSegments);
     const res = await app.inject({
@@ -559,10 +851,219 @@ describe('listSegments paging', () => {
     });
 
     expect(res.statusCode).toBe(200);
-    // Upper bound from the timerange end plus the lower bound from the cursor.
-    expect(mockClient.find.mock.calls[0][0].selector.ts_start).toEqual({
+    // Upper bound from the timerange end, lower bound from the cursor: it is
+    // later than the lookup's, so it is the stricter one.
+    expect(mainQuery().selector.ts_start).toEqual({
       $lt: '00000000015000000000',
       $gte: cursor
+    });
+    await app.close();
+  });
+
+  it('keeps the lookup bound when a cursor falls before it', async () => {
+    mockWindowFind({ lookupTsStart: tsKey(4) });
+    const cursor = tsKey(1);
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: `/flows/flow-1/segments?timerange=[5:0_15:0)&page=${cursor}`
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mainQuery().selector.ts_start).toEqual({
+      $lt: '00000000015000000000',
+      $gte: tsKey(4)
+    });
+    await app.close();
+  });
+
+  it('takes the descending cursor as an upper bound and keeps the lookup as the lower', async () => {
+    mockWindowFind({ lookupTsStart: tsKey(4) });
+    const cursor = tsKey(10);
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: `/flows/flow-1/segments?timerange=[5:0_15:0)&reverse_order=true&page=${cursor}`
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mainQuery().selector.ts_start).toEqual({
+      $lt: '00000000015000000000',
+      $lte: cursor,
+      $gte: tsKey(4)
+    });
+    await app.close();
+  });
+
+  // The lookup finds a segment starting at 4 s in each of these.
+  it.each([
+    ['ascending, at an exclusive end', `[5:0_15:0)&page=${tsKey(15)}`, 1],
+    ['ascending, past an exclusive end', `[5:0_15:0)&page=${tsKey(20)}`, 1],
+    ['ascending, past an inclusive end', `[5:0_15:0]&page=${tsKey(20)}`, 1],
+    ['ascending, past the end of an open start', `_15:0)&page=${tsKey(20)}`, 0],
+    [
+      'descending, before the first segment of the window',
+      `[5:0_15:0)&reverse_order=true&page=${tsKey(3)}`,
+      1
+    ]
+  ])(
+    'returns an empty page without the main query for a cursor %s',
+    async (_name, query, queries) => {
+      mockWindowFind({ lookupTsStart: tsKey(4) });
+
+      const app = buildApp(listSegments);
+      const res = await app.inject({
+        method: 'GET',
+        url: `/flows/flow-1/segments?timerange=${query}`
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual([]);
+      expect(res.headers['x-paging-count']).toBe('0');
+      expect(res.headers['x-paging-nextkey']).toBeUndefined();
+      expect(findCalls()).toHaveLength(queries);
+      await app.close();
+    }
+  );
+
+  it.each([
+    ['at an inclusive end', `[5:0_15:0]&page=${tsKey(15)}`],
+    [
+      'at the first segment of the window, descending',
+      `[5:0_15:0)&reverse_order=true&page=${tsKey(4)}`
+    ]
+  ])('queries for a cursor %s', async (_name, query) => {
+    mockWindowFind({ lookupTsStart: tsKey(4) });
+
+    const app = buildApp(listSegments);
+    await app.inject({
+      method: 'GET',
+      url: `/flows/flow-1/segments?timerange=${query}`
+    });
+
+    expect(mainQuery()).toBeDefined();
+    await app.close();
+  });
+});
+
+describe('listSegments window lookup', () => {
+  it('looks up the first segment that ends after the window start, on the ts_end index', async () => {
+    mockWindowFind({ lookupTsStart: '00000000004000000000' });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(lookupQuery()).toEqual({
+      selector: { flow_id: 'flow-1', ts_end: { $gt: '00000000005000000000' } },
+      sort: [{ flow_id: 'asc' }, { ts_end: 'asc' }],
+      fields: ['ts_start'],
+      use_index: ['segments-ts-end-index', 'flow-ts-end'],
+      limit: 1
+    });
+    // The lookup runs first, then the main query reads only the window.
+    expect(findCalls()).toHaveLength(2);
+    expect(findCalls()[0]).toBe(lookupQuery());
+    expect(mainQuery().selector).toEqual({
+      flow_id: 'flow-1',
+      ts_start: { $lt: '00000000015000000000', $gte: '00000000004000000000' },
+      ts_end: { $gt: '00000000005000000000' }
+    });
+    await app.close();
+  });
+
+  it('returns an empty list without the main query when no segment ends after the start', async () => {
+    mockWindowFind({ lookupTsStart: null });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[500:0_510:0)'
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual([]);
+    expect(res.headers['x-paging-count']).toBe('0');
+    expect(res.headers['x-paging-nextkey']).toBeUndefined();
+    expect(findCalls()).toHaveLength(1);
+    await app.close();
+  });
+
+  it.each([
+    ['starts after an exclusive end', '[5:0_15:0)', 20],
+    ['starts at an exclusive end', '[5:0_15:0)', 15],
+    ['starts after an inclusive end', '[5:0_15:0]', 20],
+    ['starts after an instant', '[10:0]', 12]
+  ])(
+    'returns an empty list without the main query when the first segment %s',
+    async (_name, timerange, startSec) => {
+      mockWindowFind({ lookupTsStart: tsKey(startSec) });
+
+      const app = buildApp(listSegments);
+      const res = await app.inject({
+        method: 'GET',
+        url: `/flows/flow-1/segments?timerange=${timerange}`
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual([]);
+      expect(res.headers['x-paging-count']).toBe('0');
+      expect(findCalls()).toHaveLength(1);
+      await app.close();
+    }
+  );
+
+  it('queries a segment that starts at an inclusive end', async () => {
+    mockWindowFind({ lookupTsStart: tsKey(15) });
+
+    const app = buildApp(listSegments);
+    await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0]'
+    });
+
+    expect(mainQuery().selector.ts_start).toEqual({
+      $lte: tsKey(15),
+      $gte: tsKey(15)
+    });
+    await app.close();
+  });
+
+  it('does no lookup without a timerange or when the timerange has no start', async () => {
+    mockWindowFind();
+    const app = buildApp(listSegments);
+
+    await app.inject({ method: 'GET', url: '/flows/flow-1/segments' });
+    expect(findCalls()).toHaveLength(1);
+    expect(lookupQuery()).toBeUndefined();
+
+    vi.clearAllMocks();
+    mockWindowFind();
+    await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=_15:0)'
+    });
+    expect(findCalls()).toHaveLength(1);
+    expect(lookupQuery()).toBeUndefined();
+    await app.close();
+  });
+
+  it('applies the strict ts_end side to the lookup for an instant query', async () => {
+    mockWindowFind({ lookupTsStart: '00000000010000000000' });
+
+    const app = buildApp(listSegments);
+    await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[10:0]'
+    });
+
+    expect(lookupQuery()?.selector.ts_end).toEqual({
+      $gt: '00000000010000000000'
     });
     await app.close();
   });
@@ -627,7 +1128,8 @@ describe('listSegments lookback bound', () => {
   };
   const ids = (res: { json: () => Array<{ object_id: string }> }) =>
     res.json().map((s) => s.object_id);
-  const selectorOf = () => mockClient.find.mock.calls[0][0].selector;
+  const selectorOf = () =>
+    mainQuery().selector as Record<string, Record<string, string>>;
 
   // Longest stored segment is 100 s (the spanning one); window is [150, 160).
   const fixture = () =>
@@ -643,7 +1145,7 @@ describe('listSegments lookback bound', () => {
 
   it('adds ts_start >= window start - longest to the query', async () => {
     mockFlow(100);
-    useStore([]);
+    mockWindowFind({ lookupTsStart: key(0) });
     await list('timerange=[150:0_160:0)');
     expect(selectorOf().ts_start).toEqual({
       $lt: key(160),
@@ -663,7 +1165,7 @@ describe('listSegments lookback bound', () => {
     mockFlow(undefined);
     fixture();
     const res = await list('timerange=[150:0_160:0)');
-    expect(selectorOf().ts_start).toEqual({ $lt: key(160) });
+    expect(selectorOf().ts_start).toEqual({ $lt: key(160), $gte: key(80) });
     expect(ids(res)).toEqual(['long-after-start', 'inside']);
   });
 
@@ -674,7 +1176,7 @@ describe('listSegments lookback bound', () => {
         _id: 'flow-1',
         max_ns: (100n * SEC).toString()
       });
-    useStore([]);
+    mockWindowFind({ lookupTsStart: key(0) });
     const res = await list('timerange=[150:0_160:0)');
     expect(res.statusCode).toBe(200);
     expect(selectorOf().ts_start).toEqual({ $lt: key(160), $gte: key(50) });
@@ -684,7 +1186,7 @@ describe('listSegments lookback bound', () => {
     fixture();
     const res = await list('timerange=[150:0_160:0)');
     expect(res.statusCode).toBe(200);
-    expect(selectorOf().ts_start).toEqual({ $lt: key(160) });
+    expect(selectorOf().ts_start).toEqual({ $lt: key(160), $gte: key(80) });
   });
 
   it('keeps a segment starting exactly at the bound and drops one ending exactly at the window start', async () => {
@@ -705,14 +1207,14 @@ describe('listSegments lookback bound', () => {
 
   it('omits the bound when it would fall at or before the epoch', async () => {
     mockFlow(1000);
-    useStore([]);
+    mockWindowFind({ lookupTsStart: key(0) });
     await list('timerange=[5:0_15:0)');
-    expect(selectorOf().ts_start).toEqual({ $lt: key(15) });
+    expect(selectorOf().ts_start).toEqual({ $lt: key(15), $gte: key(0) });
   });
 
   it('applies no bound and reads no record for an open-start window', async () => {
     mockFlow(100);
-    useStore([]);
+    mockWindowFind({ lookupTsStart: key(0) });
     await list('timerange=_15:0)');
     expect(selectorOf().ts_start).toEqual({ $lt: key(15) });
     expect(mockFlows.get).not.toHaveBeenCalled();
@@ -720,7 +1222,7 @@ describe('listSegments lookback bound', () => {
 
   it('reads no record without a timerange', async () => {
     mockFlow(100);
-    useStore([]);
+    mockWindowFind({ lookupTsStart: key(0) });
     await list('limit=5');
     expect(mockFlows.get).not.toHaveBeenCalled();
   });
@@ -729,27 +1231,28 @@ describe('listSegments lookback bound', () => {
     mockFlow(100);
     fixture();
     const res = await list('timerange=[150:0_160:0)&reverse_order=true');
-    expect(selectorOf().ts_start).toEqual({ $lt: key(160), $gte: key(50) });
+    // The window-start lookup's bound (80) is tighter than the lookback (50).
+    expect(selectorOf().ts_start).toEqual({ $lt: key(160), $gte: key(80) });
     expect(ids(res)).toEqual(['inside', 'long-after-start']);
   });
 
   it('keeps the lookback bound when the page cursor is below it (ascending)', async () => {
     mockFlow(100);
-    useStore([]);
+    mockWindowFind({ lookupTsStart: key(0) });
     await list(`timerange=[150:0_160:0)&page=${key(10)}`);
     expect(selectorOf().ts_start).toEqual({ $lt: key(160), $gte: key(50) });
   });
 
   it('uses the page cursor when it is above the lookback bound (ascending)', async () => {
     mockFlow(100);
-    useStore([]);
+    mockWindowFind({ lookupTsStart: key(0) });
     await list(`timerange=[150:0_160:0)&page=${key(152)}`);
     expect(selectorOf().ts_start).toEqual({ $lt: key(160), $gte: key(152) });
   });
 
   it('keeps the lookback bound alongside a descending cursor', async () => {
     mockFlow(100);
-    useStore([]);
+    mockWindowFind({ lookupTsStart: key(0) });
     await list(`timerange=[150:0_160:0)&reverse_order=true&page=${key(152)}`);
     expect(selectorOf().ts_start).toEqual({
       $lt: key(160),
@@ -760,7 +1263,7 @@ describe('listSegments lookback bound', () => {
 
   it('does not let a descending cursor widen an inclusive-end window', async () => {
     mockFlow(100);
-    useStore([]);
+    mockWindowFind({ lookupTsStart: key(0) });
     await list(`timerange=[150:0_160:0]&reverse_order=true&page=${key(999)}`);
     expect(selectorOf().ts_start.$lte).toBe(key(160));
   });
