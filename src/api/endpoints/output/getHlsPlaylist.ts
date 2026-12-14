@@ -12,10 +12,6 @@ import {
   WindowStart
 } from '../../utils/segmentWindow';
 import httpError from '../../utils/http-error';
-import {
-  getMaxSegmentDuration,
-  lookbackStartKey
-} from '../../utils/segmentLookback';
 import { buildMediaPlaylist, HlsSegment } from '../../utils/hlsManifest';
 import {
   DEFAULT_HLS_URL_TTL,
@@ -199,17 +195,6 @@ const getHlsPlaylist: FastifyPluginCallback = (fastify, _, next) => {
       }
       if (bounds.endAbove !== null) {
         selector.ts_end = { [bounds.endOp]: bounds.endAbove };
-        // Same lower bound as listSegments (see segmentLookback).
-        const lookback = lookbackStartKey(
-          await getMaxSegmentDuration(id),
-          bounds.endAbove
-        );
-        if (lookback !== null) {
-          selector.ts_start = {
-            ...(selector.ts_start as Record<string, string> | undefined),
-            $gte: lookback
-          };
-        }
       }
     }
 

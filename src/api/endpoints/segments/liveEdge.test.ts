@@ -12,12 +12,6 @@ import { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
 
 vi.mock('../../../db/client', () => ({
   segmentsClient: { find: vi.fn(), fetchRevs: vi.fn(), bulk: vi.fn() },
-  // A recorded maximum longer than any segment here: registration neither scans
-  // nor writes, and no lookback bound applies.
-  segmentMetaClient: {
-    get: vi.fn().mockResolvedValue({ max_ns: '3600000000000' }),
-    insert: vi.fn()
-  },
   webhooksClient: { find: vi.fn().mockResolvedValue({ docs: [] }) }
 }));
 vi.mock('../../utils/createS3URL', () => ({

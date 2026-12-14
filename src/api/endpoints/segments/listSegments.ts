@@ -19,10 +19,6 @@ import {
   WindowStart
 } from '../../utils/segmentWindow';
 import httpError from '../../utils/http-error';
-import {
-  getMaxSegmentDuration,
-  lookbackStartKey
-} from '../../utils/segmentLookback';
 import { StepTimer } from '../../utils/stepTimer';
 import { hold, releaseAll } from '../../utils/segmentNotifier';
 import {
@@ -225,19 +221,6 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
       }
       if (bounds.endAbove !== null) {
         selector.ts_end = { [bounds.endOp]: bounds.endAbove };
-        // Bound ts_start from below by the flow's longest segment so the index
-        // read does not start at the beginning of the flow. Null (no recorded
-        // maximum) leaves the query unbounded.
-        const lookback = lookbackStartKey(
-          await getMaxSegmentDuration(id),
-          bounds.endAbove
-        );
-        if (lookback !== null) {
-          selector.ts_start = {
-            ...(selector.ts_start as Record<string, string> | undefined),
-            $gte: lookback
-          };
-        }
       }
       // Bound ts_start from below too, so the query reads the window and not
       // every older segment of the flow. See findWindowStart.
@@ -262,22 +245,10 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
     // descending pages move backward (ts_start <= cursor). The cursor is the
     // ts_start of the first segment of this page, so it is inclusive.
     if (page) {
-      const cursorOp = reverse_order ? '$lte' : '$gte';
       const current = selector.ts_start as Record<string, string> | undefined;
-      // Keep the tighter of the cursor and any existing bound on the same
-      // operator, so a cursor can neither widen the timerange nor the lookback.
-      const existing = current?.[cursorOp];
-      const tighter =
-        existing === undefined
-          ? page
-          : reverse_order
-            ? page < existing
-              ? page
-              : existing
-            : page > existing
-              ? page
-              : existing;
-      selector.ts_start = { ...current, [cursorOp]: tighter };
+      selector.ts_start = reverse_order
+        ? { ...current, $lte: page }
+        : withLowerTsStart(current, page);
     }
 
     const max = limit ?? DEFAULT_LIMIT;
