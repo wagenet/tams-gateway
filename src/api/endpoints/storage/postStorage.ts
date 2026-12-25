@@ -37,7 +37,8 @@ const PostStorageParams = Type.Object({
 const opts = {
   schema: {
     tags: ['Storage & Segments'],
-    description: 'Allocate media object storage and return presigned PUT URLs',
+    description:
+      'Allocate media object storage and return presigned PUT and GET URLs',
     body: PostStorageBody,
     response: {
       201: PostStorageReply
@@ -47,11 +48,16 @@ const opts = {
 
 const DEFAULT_LIMIT = 1;
 const DEFAULT_CONTENT_TYPE = 'video/mp2t';
+// Seconds. Longer than the PUT's 900 s, which only bounds when an upload may
+// start: a client checking what it stored may do so long after.
+const GET_URL_TTL = 12 * 60 * 60;
 
 // Allocate media objects in the pre-provisioned bucket (S3_BUCKET) and return
 // presigned PUT URLs. The bucket must already exist; the gateway never creates
 // buckets. object_id is `<bucket>/<key>` so the same value resolves to a GET
-// URL when segments are listed.
+// URL when segments are listed. Each object also carries a presigned GET URL, so
+// a client can check the upload before it registers a segment. The flow is not
+// looked up.
 const postStorage: FastifyPluginCallback = (fastify, _, next) => {
   fastify.post<{
     Body: Static<typeof PostStorageBody>;
@@ -75,6 +81,15 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
         put_url: {
           url: await createS3URL('PUT', object_id, undefined, store),
           'content-type': contentType
+        },
+        get_url: {
+          url: await createS3URL(
+            'GET',
+            object_id,
+            { expiresIn: GET_URL_TTL },
+            store
+          ),
+          storage_id: store.id
         }
       });
     }

@@ -132,7 +132,7 @@ The gateway exposes the TAMS resources:
 | `DELETE /flows/{id}`                                | Delete a flow and its segments                            |
 | `GET /sources`                                      | List sources                                              |
 | `GET /sources/{id}`                                 | Get a source                                              |
-| `POST /flows/{id}/storage`                          | Allocate storage and get presigned PUT URLs               |
+| `POST /flows/{id}/storage`                          | Allocate storage and get presigned PUT and GET URLs       |
 | `POST /flows/{id}/segments`                         | Register a segment for a flow                             |
 | `GET /flows/{id}/segments?timerange=[start_end)`    | List a flow's segments, optionally filtered by range      |
 | `DELETE /flows/{id}/segments?timerange=[start_end)` | Delete segments completely covered by the timerange       |
