@@ -82,6 +82,31 @@ describe('postStorage', () => {
     await app.close();
   });
 
+  it('returns a GET URL in the same store, valid for 12 h', async () => {
+    process.env.S3_SECONDARY_ENDPOINT_URL = 'https://second.example.com';
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/no-such-flow/storage',
+      payload: { storage_id: SECONDARY_STORE_ID }
+    });
+    delete process.env.S3_SECONDARY_ENDPOINT_URL;
+    expect(res.statusCode).toBe(201);
+    const [object] = res.json().media_objects;
+    expect(object.get_url).toEqual({
+      url: `https://s3.example/${object.object_id}`,
+      storage_id: SECONDARY_STORE_ID
+    });
+    const call = vi
+      .mocked(createS3URL)
+      .mock.calls.filter(([method]) => method === 'GET')
+      .at(-1);
+    expect(call?.[1]).toBe(object.object_id);
+    expect(call?.[2]).toEqual({ expiresIn: 43_200 });
+    expect(call?.[3]?.endpoint).toBe('https://second.example.com');
+    await app.close();
+  });
+
   it('rejects a storage_id that is not configured', async () => {
     const app = build();
     const res = await app.inject({
