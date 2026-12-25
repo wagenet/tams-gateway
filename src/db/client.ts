@@ -21,6 +21,10 @@ const webhooksClient: DocumentScope<Static<typeof DBWebhook>> =
   client.use('webhooks');
 const deletionRequestsClient: DocumentScope<Static<typeof DBDeletionRequest>> =
   client.use('flow_delete_requests');
+// Media objects a store failed to delete, one document per object with the
+// object_id as its _id. See api/utils/reclaimObjects.ts.
+const pendingReclaimsClient: DocumentScope<object> =
+  client.use('pending_reclaims');
 
 // Mango index backing timerange queries: segments are looked up by flow_id and
 // ordered/filtered on the sortable ts_start key.
@@ -73,6 +77,7 @@ export const initDatabases = async (retries = 5, delayMs = 2000) => {
       await createDbIfMissing('segments');
       await createDbIfMissing('webhooks');
       await createDbIfMissing('flow_delete_requests');
+      await createDbIfMissing('pending_reclaims');
 
       await segmentsClient.createIndex({
         index: { fields: ['flow_id', 'ts_start'] },
@@ -123,5 +128,6 @@ export {
   sourcesClient,
   segmentsClient,
   webhooksClient,
-  deletionRequestsClient
+  deletionRequestsClient,
+  pendingReclaimsClient
 };

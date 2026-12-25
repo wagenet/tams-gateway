@@ -24,12 +24,17 @@
 import { deletionRequestsClient } from '../../db/client';
 import { DeletionRequestDoc } from '../../db/schemas/deletion-requests/DeletionRequest';
 import performDeletion from './performDeletion';
+import { retryPendingReclaims } from './reclaimObjects';
 import withCouchRetry from '../../db/withCouchRetry';
 import Logger from '../../utils/Logger';
 
 // How often to poll for pending requests when idle.
 const POLL_INTERVAL_MS = Number(process.env.DELETION_WORKER_POLL_MS) || 2000;
 
+// How often to retry media objects a store failed to delete.
+const RECLAIM_RETRY_MS = 60_000;
+
+let nextReclaimRetry = 0; // Date.now() at which the next retry is due
 let timer: NodeJS.Timeout | null = null;
 let running = false; // a process() pass is in flight
 let stopped = false; // stop() requested; do not schedule further passes
@@ -153,6 +158,10 @@ const tick = async (): Promise<void> => {
     do {
       result = await processOne();
     } while (!stopped && result === 'progressed');
+    if (!stopped && Date.now() >= nextReclaimRetry) {
+      nextReclaimRetry = Date.now() + RECLAIM_RETRY_MS;
+      await retryPendingReclaims();
+    }
   } catch (err) {
     Logger.red(
       `Deletion worker: poll failed: ${

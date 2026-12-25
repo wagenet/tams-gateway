@@ -4,6 +4,8 @@ import ErrorResponse from '../../utils/error-response';
 import { Storage } from '../../../db/schemas/storage/Storage';
 import { v4 as uuidv4 } from 'uuid';
 import createS3URL from '../../utils/createS3URL';
+import { stores } from '../../utils/stores';
+import httpError from '../../utils/http-error';
 
 const PostStorageErrorBody = Type.Intersect([
   ErrorResponse,
@@ -20,7 +22,10 @@ const PostStorageBody = Type.Object({
   // The spec sets no minimum; allow 0 (request no objects) to stay compatible.
   // `maximum` is a server-side DoS guard (see MAX_LIMIT), not a spec value.
   limit: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_LIMIT })),
-  content_type: Type.Optional(Type.String())
+  content_type: Type.Optional(Type.String()),
+  // The storage backend to allocate in (/service/storage-backends); the default
+  // store when absent.
+  storage_id: Type.Optional(Type.String())
 });
 
 const PostStorageReply = Storage;
@@ -54,6 +59,11 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
     Params: Static<typeof PostStorageParams>;
   }>('/flows/:id/storage', opts, async (request, reply) => {
     const bucket = process.env.S3_BUCKET as string;
+    const { storage_id } = request.body;
+    const store = storage_id
+      ? stores().find((s) => s.id === storage_id)
+      : stores()[0];
+    if (!store) throw httpError(400, `Unknown storage_id "${storage_id}"`);
     const limit = request.body.limit ?? DEFAULT_LIMIT;
     const contentType = request.body.content_type ?? DEFAULT_CONTENT_TYPE;
 
@@ -63,7 +73,7 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
       media_objects.push({
         object_id,
         put_url: {
-          url: await createS3URL('PUT', object_id),
+          url: await createS3URL('PUT', object_id, undefined, store),
           'content-type': contentType
         }
       });
