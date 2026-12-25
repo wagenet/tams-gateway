@@ -10,6 +10,8 @@ vi.mock('../../utils/createS3URL', () => ({
 }));
 
 import postStorage from './postStorage';
+import createS3URL from '../../utils/createS3URL';
+import { SECONDARY_STORE_ID } from '../../utils/stores';
 
 const build = (): FastifyInstance => {
   const app = fastify().withTypeProvider<TypeBoxTypeProvider>();
@@ -61,6 +63,33 @@ describe('postStorage', () => {
     const body = res.json();
     expect(body.media_objects).toHaveLength(3);
     expect(body.media_objects[0].put_url['content-type']).toBe('video/mp4');
+    await app.close();
+  });
+
+  it('allocates in the store named by storage_id', async () => {
+    process.env.S3_SECONDARY_ENDPOINT_URL = 'https://second.example.com';
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/storage',
+      payload: { storage_id: SECONDARY_STORE_ID }
+    });
+    delete process.env.S3_SECONDARY_ENDPOINT_URL;
+    expect(res.statusCode).toBe(201);
+    expect(vi.mocked(createS3URL).mock.lastCall?.[3]?.endpoint).toBe(
+      'https://second.example.com'
+    );
+    await app.close();
+  });
+
+  it('rejects a storage_id that is not configured', async () => {
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/storage',
+      payload: { storage_id: SECONDARY_STORE_ID }
+    });
+    expect(res.statusCode).toBe(400);
     await app.close();
   });
 

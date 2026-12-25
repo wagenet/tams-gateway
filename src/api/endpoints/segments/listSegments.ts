@@ -6,6 +6,7 @@ import ErrorResponse from '../../utils/error-response';
 import Segment from '../../../db/schemas/segments/Segment';
 import { DBSegment } from '../../../db/schemas/segments/Segments';
 import createS3URL from '../../utils/createS3URL';
+import { stores } from '../../utils/stores';
 import { overlapBounds, formatTimeRange } from '../../utils/timerange';
 import {
   findWindowStart,
@@ -181,7 +182,14 @@ const listSegments: FastifyPluginCallback = (fastify, _, next) => {
         timerange: doc.timerange,
         sample_count: doc.sample_count,
         sample_offset: doc.sample_offset,
-        get_urls: [{ url: await createS3URL('GET', doc.object_id) }]
+        // One per store, the default first. The gateway does not know which
+        // stores hold the object, so a client tries them in order.
+        get_urls: await Promise.all(
+          stores().map(async (store) => ({
+            url: await createS3URL('GET', doc.object_id, undefined, store),
+            storage_id: store.id
+          }))
+        )
       }))
     );
 
