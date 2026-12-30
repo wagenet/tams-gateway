@@ -100,11 +100,14 @@ const deleteFromStore = async (
 
       let response: DeleteObjectsCommandOutput;
       try {
+        // The client's request timeout ends when the headers arrive. This one
+        // also covers an answer that stops partway.
         response = await client.send(
           new DeleteObjectsCommand({
             Bucket: bucket,
             Delete: { Objects: objects, Quiet: false }
-          })
+          }),
+          { abortSignal: AbortSignal.timeout(requestTimeout) }
         );
       } catch (err) {
         const message = `store ${store.id}: ${err instanceof Error ? err.message : String(err)}`;
