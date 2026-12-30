@@ -47,3 +47,23 @@ it('reports the objects of a store that never answers as failed', async () => {
   expect(result.errors).toHaveLength(1);
   expect(result.errors[0].object_id).toBe('b/o1');
 });
+
+it('gives up on an answer that stops partway', async () => {
+  vi.stubEnv('AWS_ACCESS_KEY_ID', 'test');
+  vi.stubEnv('AWS_SECRET_ACCESS_KEY', 'test');
+  vi.stubEnv(
+    'S3_ENDPOINT_URL',
+    await listen(
+      createServer((_req, res) => {
+        res.setHeader('content-type', 'application/xml');
+        res.write('<DeleteResult>');
+      })
+    )
+  );
+
+  const result = await deleteS3Objects(['b/o1'], 200);
+
+  expect(result.deleted).toEqual([]);
+  expect(result.errors).toHaveLength(1);
+  expect(result.errors[0].object_id).toBe('b/o1');
+});
