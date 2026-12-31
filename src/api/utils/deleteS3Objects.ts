@@ -16,7 +16,7 @@ export interface DeleteS3ObjectsResult {
 
 // object_id is stored as `<bucket>/<key>` (see postStorage.ts). Split on the
 // first `/` so keys that themselves contain slashes stay intact.
-const parseObjectId = (
+export const parseObjectId = (
   objectId: string
 ): { bucket: string; key: string } | undefined => {
   const slash = objectId.indexOf('/');
@@ -40,7 +40,7 @@ const MAX_ATTEMPTS = 2;
 // env credentials, same region default. forcePathStyle keeps it working against
 // S3-compatible endpoints (e.g. MinIO) where the bucket is in the path, which is
 // how object_id (`<bucket>/<key>`) is already addressed elsewhere.
-const buildClient = (
+export const buildClient = (
   { endpoint, region, credentials }: Store,
   requestTimeout: number
 ): S3Client =>
