@@ -6,6 +6,8 @@
 // registration cutover window (postSegments.ts) both derive their grace from the
 // same value, so the advertised contract and the enforcement never drift apart.
 
+import { DEFAULT_S3_PUT_URL_TTL } from '../../config';
+
 // A positive whole number of seconds from the environment, or the default when
 // unset or empty. Anything else stops the gateway: a typo that fell back to the
 // default would delete objects sooner than the deployment asked.
@@ -36,3 +38,15 @@ export const MULTIPART_UPLOAD_WINDOW_SEC = envSeconds(
   'MULTIPART_UPLOAD_WINDOW_SEC',
   12 * 60 * 60
 );
+
+// How long an allocation record lives before its object may be reclaimed, in
+// seconds. A client may hold the presigned PUT URL for S3_PUT_URL_TTL, and still
+// has the advertised timeout to register once the upload ends.
+export const allocationGraceSec = (): number => {
+  const configured = Number(process.env.S3_PUT_URL_TTL);
+  const putUrlTtl =
+    Number.isFinite(configured) && configured >= 0
+      ? configured
+      : DEFAULT_S3_PUT_URL_TTL;
+  return Math.max(putUrlTtl, GC_SWEEP_INTERVAL_SEC) + MIN_OBJECT_TIMEOUT_SEC;
+};

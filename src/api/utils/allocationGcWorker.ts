@@ -12,11 +12,10 @@
 // the grace period and reclaims the object (and its record) when no segment
 // references it.
 //
-// Grace: an object is eligible only once it is older than the advertised
-// min_object_timeout plus one sweep interval, so a registration that lands just
-// before the deadline is never raced. The grace is derived from the same
-// constants GET /service advertises (minObjectTimeout.ts), so the contract and
-// the enforcement cannot drift.
+// Grace: an object is eligible only once its presigned PUT URL has expired (or a
+// sweep interval has passed, if longer) and the advertised min_object_timeout
+// has passed after that. The value comes from allocationGraceSec
+// (minObjectTimeout.ts), which the registration cutover window shares.
 //
 // Each pass starts by retrying the objects a store failed to delete earlier, here
 // or in the deletion worker (retryPendingReclaims in reclaimObjects.ts).
@@ -39,10 +38,7 @@ import {
   DBAllocationDoc,
   DBGcLeaseDoc
 } from '../../db/schemas/allocations/Allocation';
-import {
-  MIN_OBJECT_TIMEOUT_SEC,
-  GC_SWEEP_INTERVAL_SEC
-} from './minObjectTimeout';
+import { allocationGraceSec } from './minObjectTimeout';
 import {
   deleteObjectsOrRetryLater,
   retryPendingReclaims
@@ -61,10 +57,8 @@ const GC_POLL_INTERVAL_MS = Number(process.env.ALLOCATION_GC_POLL_MS) || 300000;
 const LEASE_DURATION_MS =
   Number(process.env.ALLOCATION_GC_LEASE_MS) || GC_POLL_INTERVAL_MS;
 
-// Grace before an allocation record is eligible for GC: the advertised
-// min_object_timeout plus one sweep interval, so a registration that lands just
-// before the deadline is never garbage collected out from under itself.
-const GRACE_MS = (MIN_OBJECT_TIMEOUT_SEC + GC_SWEEP_INTERVAL_SEC) * 1000;
+// Grace before an allocation record is eligible for GC.
+const GRACE_MS = allocationGraceSec() * 1000;
 
 // How many expired records to fetch per sweep query. A sweep drains successive
 // batches until no further progress is made.

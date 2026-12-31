@@ -86,8 +86,8 @@ allocated by `POST /flows/{id}/storage`; raise it for writers that may stay offl
 longer than 15 minutes before finishing an upload),
 `MIN_OBJECT_TIMEOUT_SEC` (default `300`, the `min_object_timeout` that
 `GET /service` advertises: an object allocated and not registered as a segment may
-be garbage collected this long plus 5 minutes after allocation; it also sets how
-long after an upgrade objects without an allocation record are still accepted),
+be garbage collected this long after the longer of `S3_PUT_URL_TTL` and 5 minutes
+has passed since allocation),
 `MULTIPART_UPLOAD_WINDOW_SEC` (default `43200`, how long an upload in parts may
 go without a `parts` or `complete` call before that timeout starts to run; both must be positive whole seconds),
 `LIVE_RECENCY_WINDOW` (default `30`, seconds within which the latest segment marks
@@ -110,10 +110,11 @@ it is safe to run several gateway instances.
 - **Allocation GC worker** garbage collects Media Objects that were allocated by
   `POST /flows/{id}/storage` but never registered as Flow Segments, so
   allocated-but-unregistered objects do not leak. It sweeps for allocation
-  records older than the advertised `min_object_timeout` plus one sweep interval
-  and reclaims each object no surviving segment references. Each sweep first
-  retries the objects a store failed to delete, whichever worker deleted them;
-  their ids are kept in the `pending_reclaims` database. Tunables:
+  records whose PUT URL has expired (`S3_PUT_URL_TTL`, or the sweep interval if
+  longer) at least the advertised `min_object_timeout` ago, and reclaims each
+  object no surviving segment references. Each sweep first retries the objects a
+  store failed to delete, whichever worker deleted them; their ids are kept in the
+  `pending_reclaims` database. Tunables:
   `ALLOCATION_GC_POLL_MS` (default `300000`, sweep interval) and
   `ALLOCATION_GC_LEASE_MS` (default equals the sweep interval, sweep lease
   duration).
@@ -240,8 +241,9 @@ a presigned PUT URL for in a dedicated `allocations` database (keyed by
 was allocated, or one already registered as a segment in another flow (allowed
 cross-flow reuse); the allocation record is removed when the object is
 registered. Objects allocated just before an upgrade to this behaviour have no
-record, so for a short cutover window after the `allocations` database is first
-created a record-less, never-registered object is still accepted.
+record, so a record-less, never-registered object is still accepted for
+`MULTIPART_UPLOAD_WINDOW_SEC` (or the life of an allocation record, if longer),
+counted from when the `allocations` database is first created.
 
 `GET /flows/{id}/segments` is paged: pass `limit` to cap the page size, and follow
 the `Link: <...>; rel="next"` response header (or pass the `X-Paging-NextKey` value
@@ -262,8 +264,8 @@ Unlike an object from `/flows/{id}/storage`, one uploaded in parts may be
 registered on any flow.
 Register the object as a segment within `MULTIPART_UPLOAD_WINDOW_SEC` of the last
 call to `parts` or `complete` (or of starting the upload); the gateway may garbage
-collect it `MIN_OBJECT_TIMEOUT_SEC` plus 5
-minutes after that window ends.
+collect it once that window has ended
+and the life of an allocation record (see `MIN_OBJECT_TIMEOUT_SEC`) has passed.
 
 Individual flow and source properties can be read and edited without a full
 `PUT`: `GET`/`PUT`/`DELETE /flows/{id}/{property}` for `description`, `label`,
