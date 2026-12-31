@@ -243,7 +243,8 @@ cross-flow reuse); the allocation record is removed when the object is
 registered. Objects allocated just before an upgrade to this behaviour have no
 record, so a record-less, never-registered object is still accepted for
 `MULTIPART_UPLOAD_WINDOW_SEC` (or the life of an allocation record, if longer),
-counted from when the `allocations` database is first created.
+counted from when the `allocations` database is first created. An object whose
+record has been removed is not accepted this way.
 
 `GET /flows/{id}/segments` is paged: pass `limit` to cap the page size, and follow
 the `Link: <...>; rel="next"` response header (or pass the `X-Paging-NextKey` value

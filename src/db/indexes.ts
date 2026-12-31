@@ -10,10 +10,11 @@ export const SEGMENTS_TS_END_INDEX = {
   name: 'flow-ts-end'
 };
 
-// Mango index backing object-reclaim lookups: when a Flow or its segments are
-// deleted, reclaimObjects looks up the surviving segments that reference each
-// candidate object_id. It queries this index as a view, so changing its fields
-// changes the keys that lookup must send.
+// Mango index on object_id, one row per segment. It backs object-reclaim
+// lookups: when a Flow or its segments are deleted, reclaimObjects looks up the
+// surviving segments that reference each candidate object_id. postSegments uses
+// it to check that an object is already registered. Both query it as a view, so
+// changing its fields changes the keys they must send.
 export const SEGMENTS_OBJECT_INDEX = {
   ddoc: 'segments-object-index',
   name: 'object-id'

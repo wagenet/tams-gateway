@@ -4,6 +4,7 @@ import Segment from '../../../db/schemas/segments/Segment';
 import { DBSegment } from '../../../db/schemas/segments/Segments';
 import { segmentsClient, allocationsClient } from '../../../db/client';
 import { CUTOVER_MARKER_ID } from '../../../db/schemas/allocations/Allocation';
+import { SEGMENTS_OBJECT_INDEX } from '../../../db/indexes';
 import getOrUndefined from '../../../db/getOrUndefined';
 import { parseTimeRange, segmentKeys, toKey } from '../../utils/timerange';
 import withCouchRetry from '../../../db/withCouchRetry';
@@ -27,34 +28,6 @@ const SHUTDOWN_WEBHOOK_WAIT_MS = 5000;
 // allocation record lives, or the time an upload in parts may take if longer.
 const cutoverWindowMs = (): number =>
   Math.max(allocationGraceSec(), MULTIPART_UPLOAD_WINDOW_SEC) * 1000;
-
-// How many registration lookups run at once.
-const LOOKUP_CONCURRENCY = 20;
-
-// The given object_ids that at least one segment references. One lookup per id:
-// an equality selector reads only that id's rows of SEGMENTS_OBJECT_INDEX (an
-// $in selector reads the whole index), and one row answers it however many
-// segments the object has.
-const findRegisteredObjects = async (
-  objectIds: string[]
-): Promise<Set<string>> => {
-  const registered = new Set<string>();
-  for (let i = 0; i < objectIds.length; i += LOOKUP_CONCURRENCY) {
-    await Promise.all(
-      objectIds.slice(i, i + LOOKUP_CONCURRENCY).map(async (objectId) => {
-        const found = await withCouchRetry(() =>
-          segmentsClient.find({
-            selector: { object_id: objectId },
-            fields: ['object_id'],
-            limit: 1
-          })
-        );
-        if (found.docs.length > 0) registered.add(objectId);
-      })
-    );
-  }
-  return registered;
-};
 
 // Outcome of the allocation guard for one request. `rejected` maps an object_id
 // to the reason it may not be registered for this flow; every prepared segment
@@ -154,12 +127,55 @@ const cutoverCreatedAt = async (): Promise<number | undefined> => {
   return undefined;
 };
 
+// How many object lookups one request keeps in flight.
+const OBJECT_LOOKUP_CONCURRENCY = 10;
+
+// Whether any segment, in any flow, references the object. SEGMENTS_OBJECT_INDEX
+// is read as a view with one key, so the cost depends neither on the size of the
+// database nor on how many segments reference the object.
+const isRegistered = async (objectId: string): Promise<boolean> => {
+  const res = await withCouchRetry(() =>
+    segmentsClient.view<null>(
+      SEGMENTS_OBJECT_INDEX.ddoc,
+      SEGMENTS_OBJECT_INDEX.name,
+      // Index keys are arrays; a bare string would match nothing.
+      { key: [objectId], reduce: false, limit: 1 }
+    )
+  );
+  // nano resolves with '' when a 200 response is cut off. That must not read as
+  // "not registered", which the cutover window accepts.
+  if (!Array.isArray(res?.rows)) {
+    throw new Error('Malformed response to the object registration lookup');
+  }
+  // CouchDB matches keys by collation, so the row can be for an equivalent but
+  // different id. That does not count as a registration of this one. If both are
+  // registered this one may be rejected, but never wrongly accepted.
+  return res.rows.some(
+    (row) => (row.key as unknown as [string])[0] === objectId
+  );
+};
+
+// The given object_ids that no segment references, in order. Each id has its own
+// lookup: in one query for all of them, the segments of a much-reused object
+// could fill the result and hide the others.
+const findUnregisteredObjects = async (
+  objectIds: string[]
+): Promise<string[]> => {
+  const unregistered: string[] = [];
+  for (let i = 0; i < objectIds.length; i += OBJECT_LOOKUP_CONCURRENCY) {
+    const ids = objectIds.slice(i, i + OBJECT_LOOKUP_CONCURRENCY);
+    const registered = await Promise.all(ids.map(isRegistered));
+    unregistered.push(...ids.filter((_, index) => !registered[index]));
+  }
+  return unregistered;
+};
+
 // Decide which object_ids in a registration request may be registered for the
 // flow (issue #126, TAMS "SHOULD reject registrations referencing a newly
 // created Media Object not intended for the Flow / SHOULD accept reuse of an
-// existing object from another Flow"). Bulk by design: one allocations fetch,
-// one indexed segments lookup per miss, and the marker read only when a miss
-// survives that. No HEAD/GET against object storage.
+// existing object from another Flow"). One bulk allocations fetch, one indexed
+// segments lookup per miss, and the marker read only when a miss survives that.
+// No HEAD/GET against object storage.
 //
 // For each distinct object_id:
 //   - an allocation record for THIS flow, or one marked any_flow (an upload in
@@ -184,17 +200,22 @@ const runAllocationGuard = async (
   const fetched = await withCouchRetry(() =>
     allocationsClient.fetch({ keys: objectIds })
   );
+  // Objects whose record was removed: registered once, or garbage collected.
+  const removed = new Set<string>();
   const recordByObject = new Map<
     string,
     { flow_id: string; rev: string; any_flow?: boolean }
   >();
   for (const row of fetched.rows) {
     // fetch rows are a union of found rows ({ id, doc }) and not_found rows
-    // ({ key, error }); keep only rows that carry an allocation doc.
+    // ({ key, error }). A removed record is a found row with value.deleted and
+    // no doc.
     const r = row as {
       id?: string;
+      value?: { deleted?: boolean };
       doc?: { flow_id?: string; _rev?: string; any_flow?: boolean };
     };
+    if (r.id && r.value?.deleted) removed.add(r.id);
     if (r.id && r.doc?.flow_id && r.doc._rev) {
       recordByObject.set(r.id, {
         flow_id: r.doc.flow_id,
@@ -221,22 +242,22 @@ const runAllocationGuard = async (
 
   if (noRecord.length === 0) return { rejected, consumable };
 
-  // Look up the misses only: an object already registered as a segment in ANY
-  // flow is allowed cross-flow reuse.
-  const registeredObjects = await findRegisteredObjects(noRecord);
-
-  const unknown = noRecord.filter((id) => !registeredObjects.has(id));
+  // An object already registered as a segment in ANY flow is allowed cross-flow
+  // reuse.
+  const unknown = await findUnregisteredObjects(noRecord);
   if (unknown.length === 0) return { rejected, consumable };
 
   // Objects with neither a record nor an existing registration. Accept them only
   // inside the post-upgrade cutover window, so objects allocated just before the
-  // allocations database existed still register; reject them after it. No HEAD
-  // fallback. A missing marker fails closed (reject).
+  // allocations database existed still register; reject them after it. One whose
+  // record was removed was allocated since then and may be gone from the store,
+  // so it is rejected inside the window too. No HEAD fallback. A missing marker
+  // fails closed (reject).
   const createdAt = await cutoverCreatedAt();
   const withinCutover =
     createdAt !== undefined && Date.now() < createdAt + cutoverWindowMs();
   for (const objectId of unknown) {
-    if (withinCutover) {
+    if (withinCutover && !removed.has(objectId)) {
       Logger.yellow(
         `Accepting segment for object ${objectId} in flow ${flowId}: no ` +
           'allocation record, within the post-upgrade cutover window'
