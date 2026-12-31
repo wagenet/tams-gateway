@@ -138,12 +138,13 @@ describe('allocation GC worker', () => {
 
   it.each([
     ['the default', undefined, 900],
+    ['an empty setting, so the default', '', 900],
     ['a configured', '43200', 43_200]
   ])(
     'keeps an object until the timeout after %s PUT URL lifetime',
     async (_name, ttl, seconds) => {
-      if (ttl) process.env.S3_PUT_URL_TTL = ttl;
-      else delete process.env.S3_PUT_URL_TTL;
+      if (ttl === undefined) delete process.env.S3_PUT_URL_TTL;
+      else process.env.S3_PUT_URL_TTL = ttl;
       const age = (seconds + 300) * 1000;
       allocations = new FakeAllocations([
         makeRecord({ allocated_at: Date.now() - age + 60_000 })
