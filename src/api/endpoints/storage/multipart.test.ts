@@ -104,6 +104,8 @@ let store: FakeStore;
 let second: FakeStore;
 let app: ReturnType<typeof api>;
 let allocate: ReturnType<typeof vi.spyOn>;
+let record: ReturnType<typeof vi.spyOn>;
+let rewrite: ReturnType<typeof vi.spyOn>;
 
 beforeEach(async () => {
   store = await new FakeStore().start();
@@ -116,6 +118,13 @@ beforeEach(async () => {
   vi.stubEnv('S3_SECONDARY_ACCESS_KEY_ID', 'second');
   vi.stubEnv('S3_SECONDARY_SECRET_ACCESS_KEY', 'test');
   allocate = vi.spyOn(allocationsClient, 'bulk').mockResolvedValue([]);
+  // No allocation record, unless a test gives the upload one.
+  record = vi
+    .spyOn(allocationsClient, 'get')
+    .mockRejectedValue({ statusCode: 404 });
+  rewrite = vi
+    .spyOn(allocationsClient, 'insert')
+    .mockResolvedValue({ ok: true, id: 'tams/obj', rev: '2-b' });
   app = api({ title: 'test', apiToken: TOKEN, enableUi: false });
 });
 
@@ -360,6 +369,75 @@ describe('POST /storage/multipart/complete', () => {
     store.parts = new Map([[1, 7]]);
     store.fail = { status: 400, code: 'InvalidPart', on: 'POST' };
     expect((await complete({ ...sized, size: 7 })).statusCode).toBe(409);
+  });
+});
+
+describe('the upload window', () => {
+  const HOUR = 3600_000;
+  const held = (extra: object = { any_flow: true }) =>
+    record.mockResolvedValue({
+      _id: 'tams/obj',
+      _rev: '1-a',
+      object_id: 'tams/obj',
+      flow_id: 'f',
+      allocated_at: 1,
+      ...extra
+    } as never);
+  const restarted = expect.objectContaining({
+    _rev: '1-a',
+    any_flow: true,
+    allocated_at: 1_000 + 12 * HOUR
+  });
+
+  beforeEach(() => {
+    vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    store.parts = new Map([
+      [1, PART],
+      [2, PART],
+      [3, 7]
+    ]);
+  });
+
+  it.each([
+    ['parts', parts],
+    ['complete', complete]
+  ])('restarts on %s', async (_, call) => {
+    held();
+    expect((await call()).statusCode).toBe(200);
+    expect(rewrite).toHaveBeenCalledWith(restarted);
+  });
+
+  it('leaves the record of a single upload as it is', async () => {
+    held({});
+    expect((await parts()).statusCode).toBe(200);
+    expect(rewrite).not.toHaveBeenCalled();
+  });
+
+  it('does not write back a record that is gone', async () => {
+    expect((await parts()).statusCode).toBe(200);
+    expect(rewrite).not.toHaveBeenCalled();
+  });
+
+  it('does not restart for an upload the store does not know', async () => {
+    held();
+    store.open = false;
+    expect((await parts()).statusCode).toBe(404);
+    expect(rewrite).not.toHaveBeenCalled();
+  });
+
+  it('answers as usual when another call wrote the record first', async () => {
+    held();
+    rewrite.mockRejectedValue({ statusCode: 409 });
+    expect((await parts()).statusCode).toBe(200);
+  });
+
+  it('completes nothing when the window cannot be restarted', async () => {
+    held();
+    rewrite.mockRejectedValue(
+      Object.assign(new Error('down'), { statusCode: 500 })
+    );
+    expect((await complete()).statusCode).toBe(500);
+    expect(store.requests.map((r) => r.method)).toEqual(['GET']);
   });
 });
 

@@ -89,7 +89,7 @@ longer than 15 minutes before finishing an upload),
 be garbage collected this long plus 5 minutes after allocation; it also sets how
 long after an upgrade objects without an allocation record are still accepted),
 `MULTIPART_UPLOAD_WINDOW_SEC` (default `43200`, how long an upload in parts may
-take before that timeout starts to run; both must be positive whole seconds),
+go without a `parts` or `complete` call before that timeout starts to run; both must be positive whole seconds),
 `LIVE_RECENCY_WINDOW` (default `30`, seconds within which the latest segment marks
 a flow live), `LIVE_WINDOW_SEC` (default `300`, span in seconds of the live
 HLS playlist DVR window ending at the live edge) and `WEBHOOK_TIMEOUT_MS` (default
@@ -260,8 +260,9 @@ wrong size. Both answer `404` once the upload is completed, aborted or expired.
 Pass the same `storage_id` to every call.
 Unlike an object from `/flows/{id}/storage`, one uploaded in parts may be
 registered on any flow.
-Register the object as a segment within `MULTIPART_UPLOAD_WINDOW_SEC` of starting
-the upload; the gateway may garbage collect it `MIN_OBJECT_TIMEOUT_SEC` plus 5
+Register the object as a segment within `MULTIPART_UPLOAD_WINDOW_SEC` of the last
+call to `parts` or `complete` (or of starting the upload); the gateway may garbage
+collect it `MIN_OBJECT_TIMEOUT_SEC` plus 5
 minutes after that window ends.
 
 Individual flow and source properties can be read and edited without a full

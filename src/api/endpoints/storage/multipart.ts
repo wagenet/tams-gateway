@@ -12,6 +12,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { allocationsClient } from '../../../db/client';
 import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
 import GetUrl from '../../../db/schemas/storage/GetUrl';
+import getOrUndefined from '../../../db/getOrUndefined';
 import withCouchRetry from '../../../db/withCouchRetry';
 import createS3URL from '../../utils/createS3URL';
 import { buildClient, parseObjectId } from '../../utils/deleteS3Objects';
@@ -164,6 +165,24 @@ const listParts = async (
   return parts;
 };
 
+// The allocation date of an upload in parts: when its window ends.
+const windowEnd = (): number => Date.now() + MULTIPART_UPLOAD_WINDOW_SEC * 1000;
+
+// Restart the window of an upload a client is still working on, so that one
+// resumed again and again is not garbage collected under it. Only the record of
+// an upload in parts is touched, and one that is gone (the object is registered,
+// or was collected) is not written back.
+const restartWindow = async (objectId: string): Promise<void> => {
+  const record = await getOrUndefined(allocationsClient, objectId);
+  if (!record || !('any_flow' in record) || !record.any_flow) return;
+  try {
+    await allocationsClient.insert({ ...record, allocated_at: windowEnd() });
+  } catch (err) {
+    // Another call restarted it, or it was just registered or collected.
+    if ((err as { statusCode?: number }).statusCode !== 409) throw err;
+  }
+};
+
 const getUrlFor = async (
   objectId: string,
   store: Store
@@ -202,12 +221,9 @@ const multipart: FastifyPluginCallback = (fastify, _, next) => {
       await withCouchRetry(() =>
         allocationsClient.bulk({
           docs: [
-            buildAllocation(
-              object_id,
-              request.params.id,
-              Date.now() + MULTIPART_UPLOAD_WINDOW_SEC * 1000,
-              { anyFlow: true }
-            )
+            buildAllocation(object_id, request.params.id, windowEnd(), {
+              anyFlow: true
+            })
           ]
         })
       );
@@ -238,6 +254,8 @@ const multipart: FastifyPluginCallback = (fastify, _, next) => {
       const stored = await withStore(store, (client, options) =>
         listParts(client, upload, sizes, options)
       );
+      // The store knows the upload, so the client is resuming it.
+      await restartWindow(object_id);
       const missing = sizes.flatMap((_, i) =>
         stored.has(i + 1) ? [] : [i + 1]
       );
@@ -270,14 +288,19 @@ const multipart: FastifyPluginCallback = (fastify, _, next) => {
       const store = storeFor(storage_id);
       const upload = { ...locationOf(object_id), UploadId: upload_id };
       const sizes = partSizes(size, part_size);
-      await withStore(store, async (client, options) => {
+      const Parts = await withStore(store, async (client, options) => {
         const stored = await listParts(client, upload, sizes, options);
-        const Parts = sizes.map((_, i) => {
+        return sizes.map((_, i) => {
           const part = stored.get(i + 1);
           if (!part)
             throw httpError(409, `Part ${i + 1} is missing or the wrong size`);
           return { PartNumber: i + 1, ETag: part.ETag };
         });
+      });
+      // Before completing: a database failure after it would leave the client
+      // retrying an upload the store no longer knows.
+      await restartWindow(object_id);
+      await withStore(store, async (client, options) => {
         try {
           await client.send(
             new CompleteMultipartUploadCommand({

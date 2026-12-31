@@ -29,9 +29,9 @@ export const MIN_OBJECT_TIMEOUT = `${MIN_OBJECT_TIMEOUT_SEC}:0`;
 // How often the allocation GC worker sweeps for expired allocation records.
 export const GC_SWEEP_INTERVAL_SEC = 300;
 
-// How long an upload in parts may run before its allocation record starts to age
-// towards garbage collection. Such an upload is resumable and can far outlast
-// the minimum object timeout.
+// How long an upload in parts may go untouched before its allocation record starts
+// to age towards garbage collection. Such an upload is resumable and can far
+// outlast the minimum object timeout.
 export const MULTIPART_UPLOAD_WINDOW_SEC = envSeconds(
   'MULTIPART_UPLOAD_WINDOW_SEC',
   12 * 60 * 60
