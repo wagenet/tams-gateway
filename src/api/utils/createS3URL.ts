@@ -54,7 +54,8 @@ const getPresigner = ({
 // instead of getting fresh signatures every time, which made hls.js treat the
 // playlist as constantly changing and hammer the manifest. Omitting both keeps
 // the existing fresh-900s behaviour for all other callers. `options.query` adds
-// signed query parameters, such as the part number of a multipart upload.
+// signed query parameters, such as the part number of a multipart upload, to
+// any the object_id carries; on the same name the added value wins.
 const createS3URL = async (
   method: S3Methods,
   key?: string,
@@ -76,7 +77,11 @@ const createS3URL = async (
     presignOpts.signingDate = options.signingDate;
 
   const signedUrlObject = await presigner.presign(
-    new HttpRequest({ ...url, method, query: options?.query }),
+    new HttpRequest({
+      ...url,
+      method,
+      query: { ...url.query, ...options?.query }
+    }),
     presignOpts
   );
   return formatUrl(signedUrlObject);
