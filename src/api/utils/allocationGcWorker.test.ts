@@ -99,8 +99,8 @@ vi.mock('./deleteS3Objects', () => ({
 type Worker = typeof import('./allocationGcWorker');
 const loadWorker = async (): Promise<Worker> => import('./allocationGcWorker');
 
-// Grace is MIN_OBJECT_TIMEOUT_SEC (300) + GC_SWEEP_INTERVAL_SEC (300) = 600s.
-const GRACE_MS = 600_000;
+// Grace is S3_PUT_URL_TTL (default 900) + MIN_OBJECT_TIMEOUT_SEC (300) = 1200s.
+const GRACE_MS = 1_200_000;
 
 const makeRecord = (over: Partial<DBAllocationDoc> = {}): DBAllocationDoc => ({
   _id: 'bucket/obj-1',
@@ -135,6 +135,31 @@ describe('allocation GC worker', () => {
     expect(deleteS3).not.toHaveBeenCalled();
     expect(allocations.docs.has('bucket/obj-1')).toBe(true);
   });
+
+  it.each([
+    ['the default', undefined, 900],
+    ['a configured', '43200', 43_200]
+  ])(
+    'keeps an object until the timeout after %s PUT URL lifetime',
+    async (_name, ttl, seconds) => {
+      if (ttl) process.env.S3_PUT_URL_TTL = ttl;
+      else delete process.env.S3_PUT_URL_TTL;
+      const age = (seconds + 300) * 1000;
+      allocations = new FakeAllocations([
+        makeRecord({ allocated_at: Date.now() - age + 60_000 })
+      ]);
+      const worker = await loadWorker();
+      await worker.__sweepOnce();
+      expect(deleteS3).not.toHaveBeenCalled();
+
+      allocations = new FakeAllocations([
+        makeRecord({ allocated_at: Date.now() - age - 60_000 })
+      ]);
+      await worker.__sweepOnce();
+      expect(deleteS3).toHaveBeenCalledTimes(1);
+      delete process.env.S3_PUT_URL_TTL;
+    }
+  );
 
   it('reclaims an expired, never-registered object: record and object both gone', async () => {
     // Spy on the shared console sink rather than the Logger instance: the worker

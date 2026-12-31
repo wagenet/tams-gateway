@@ -5,7 +5,6 @@ import { DBSegment } from '../../../db/schemas/segments/Segments';
 import { segmentsClient, allocationsClient } from '../../../db/client';
 import { CUTOVER_MARKER_ID } from '../../../db/schemas/allocations/Allocation';
 import getOrUndefined from '../../../db/getOrUndefined';
-import { DEFAULT_S3_PUT_URL_TTL } from '../../../config';
 import { parseTimeRange, segmentKeys, toKey } from '../../utils/timerange';
 import withCouchRetry from '../../../db/withCouchRetry';
 import notifyWebhooks from '../../utils/notifyWebhooks';
@@ -13,39 +12,44 @@ import { recordSegments } from '../../utils/liveEdge';
 import { notifySegments } from '../../utils/segmentNotifier';
 import { StepTimer } from '../../utils/stepTimer';
 import { drainPending, trackPending } from '../../utils/pendingWork';
-import {
-  MIN_OBJECT_TIMEOUT_SEC,
-  GC_SWEEP_INTERVAL_SEC
-} from '../../utils/minObjectTimeout';
+import { allocationGraceSec } from '../../utils/minObjectTimeout';
 import Logger from '../../../utils/Logger';
 
 // Longest shutdown waits for in-flight webhook deliveries.
 const SHUTDOWN_WEBHOOK_WAIT_MS = 5000;
 
-// Cutover window inputs (issue #126, triage point 1). min_object_timeout is the
-// value advertised at GET /service, and the GC sweep interval is the period of
-// the stale-record GC added by issue #127; both come from the shared
-// minObjectTimeout constants so the window matches the GC worker's grace. An
-// object with no allocation record and no existing registration is accepted only
-// while now is within the window below of the cutover marker, so objects
-// allocated just before the upgrade still register.
+// An object with no allocation record and no existing registration is accepted
+// only while now is within the cutover window of the cutover marker, so objects
+// allocated just before the upgrade still register. The window is as long as an
+// allocation record lives.
+const cutoverWindowMs = (): number => allocationGraceSec() * 1000;
 
-// Length of the post-upgrade cutover window, in ms. The max of the object
-// timeout plus a GC sweep (an object could legitimately be registered that
-// late) and the configured presigned PUT TTL (a writer may hold a PUT URL that
-// long before uploading). Reads S3_PUT_URL_TTL directly, the same way
-// postStorage resolves it.
-const cutoverWindowMs = (): number => {
-  const configured = Number(process.env.S3_PUT_URL_TTL);
-  const s3PutUrlTtl =
-    Number.isFinite(configured) && configured >= 0
-      ? configured
-      : DEFAULT_S3_PUT_URL_TTL;
-  const seconds = Math.max(
-    MIN_OBJECT_TIMEOUT_SEC + GC_SWEEP_INTERVAL_SEC,
-    s3PutUrlTtl
-  );
-  return seconds * 1000;
+// How many registration lookups run at once.
+const LOOKUP_CONCURRENCY = 20;
+
+// The given object_ids that at least one segment references. One lookup per id:
+// an equality selector reads only that id's rows of SEGMENTS_OBJECT_INDEX (an
+// $in selector reads the whole index), and one row answers it however many
+// segments the object has.
+const findRegisteredObjects = async (
+  objectIds: string[]
+): Promise<Set<string>> => {
+  const registered = new Set<string>();
+  for (let i = 0; i < objectIds.length; i += LOOKUP_CONCURRENCY) {
+    await Promise.all(
+      objectIds.slice(i, i + LOOKUP_CONCURRENCY).map(async (objectId) => {
+        const found = await withCouchRetry(() =>
+          segmentsClient.find({
+            selector: { object_id: objectId },
+            fields: ['object_id'],
+            limit: 1
+          })
+        );
+        if (found.docs.length > 0) registered.add(objectId);
+      })
+    );
+  }
+  return registered;
 };
 
 // Outcome of the allocation guard for one request. `rejected` maps an object_id
@@ -150,8 +154,8 @@ const cutoverCreatedAt = async (): Promise<number | undefined> => {
 // flow (issue #126, TAMS "SHOULD reject registrations referencing a newly
 // created Media Object not intended for the Flow / SHOULD accept reuse of an
 // existing object from another Flow"). Bulk by design: one allocations fetch,
-// at most one segments $in query for the misses, and the marker read only when a
-// miss survives that. No HEAD/GET against object storage.
+// one indexed segments lookup per miss, and the marker read only when a miss
+// survives that. No HEAD/GET against object storage.
 //
 // For each distinct object_id:
 //   - an allocation record for THIS flow  -> allowed, record consumed on write;
@@ -205,21 +209,9 @@ const runAllocationGuard = async (
 
   if (noRecord.length === 0) return { rejected, consumable };
 
-  // One segments $in query for the misses only: an object already registered as
-  // a segment in ANY flow is allowed cross-flow reuse. Backed by
-  // SEGMENTS_OBJECT_INDEX, the same selector reclaimObjects relies on.
-  const referencing = await withCouchRetry(() =>
-    segmentsClient.find({
-      selector: { object_id: { $in: noRecord } },
-      fields: ['object_id'],
-      limit: noRecord.length
-    })
-  );
-  const registeredObjects = new Set<string>();
-  for (const doc of referencing.docs) {
-    const objectId = (doc as { object_id?: string }).object_id;
-    if (objectId) registeredObjects.add(objectId);
-  }
+  // Look up the misses only: an object already registered as a segment in ANY
+  // flow is allowed cross-flow reuse.
+  const registeredObjects = await findRegisteredObjects(noRecord);
 
   const unknown = noRecord.filter((id) => !registeredObjects.has(id));
   if (unknown.length === 0) return { rejected, consumable };

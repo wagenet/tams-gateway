@@ -561,13 +561,42 @@ describe('postSegments', () => {
 });
 
 describe('postSegments allocation guard (#126)', () => {
-  // Default cutover window with S3_PUT_URL_TTL unset: max(300 + 300, 900) = 900s.
-  const WINDOW_MS = 900_000;
+  // Default cutover window with S3_PUT_URL_TTL unset: 900 + 300 = 1200s.
+  const WINDOW_MS = 1_200_000;
   const SEGMENT = { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' };
 
   beforeEach(() => {
     delete process.env.S3_PUT_URL_TTL;
     mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
+  });
+
+  // An object may have any number of segments; each missed id is looked up by
+  // itself, so one with many cannot crowd another out of the answer.
+  it('looks up each object without a record by itself', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys)
+    );
+    mockClient.find.mockImplementation(async ({ selector }) => ({
+      docs: [{ object_id: selector.object_id }]
+    }));
+    const ids = Array.from({ length: 45 }, (_, i) => `bucket/obj-${i}`);
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: ids.map((object_id, i) => ({
+        object_id,
+        timerange: `[${i}:0_${i + 1}:0)`
+      }))
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.find.mock.calls.map(([q]) => q.selector)).toEqual(
+      ids.map((object_id) => ({ object_id }))
+    );
+    expect(mockClient.find.mock.calls.every(([q]) => q.limit === 1)).toBe(true);
+    await app.close();
   });
 
   // C2: an object allocated for the same flow registers and its record is consumed.
@@ -586,7 +615,7 @@ describe('postSegments allocation guard (#126)', () => {
     });
 
     expect(res.statusCode).toBe(201);
-    // Bulk by design: one allocations fetch, no segments $in (no misses), one
+    // Bulk by design: one allocations fetch, no segments lookup (no misses), one
     // allocations bulk-delete (criterion 9). No object-storage access (c8).
     expect(allocClient.fetch).toHaveBeenCalledTimes(1);
     expect(mockClient.find).not.toHaveBeenCalled();
@@ -626,11 +655,11 @@ describe('postSegments allocation guard (#126)', () => {
     // Nothing written, no record consumed.
     expect(mockClient.bulk).not.toHaveBeenCalled();
     expect(allocClient.bulk).not.toHaveBeenCalled();
-    // One allocations fetch, one segments $in for the miss only.
+    // One allocations fetch, one segments lookup for the miss only.
     expect(allocClient.fetch).toHaveBeenCalledTimes(1);
     expect(mockClient.find).toHaveBeenCalledTimes(1);
     expect(mockClient.find.mock.calls[0][0].selector).toEqual({
-      object_id: { $in: ['bucket/obj-1'] }
+      object_id: 'bucket/obj-1'
     });
     await app.close();
   });
