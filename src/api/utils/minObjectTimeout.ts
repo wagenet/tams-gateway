@@ -6,11 +6,33 @@
 // registration cutover window (postSegments.ts) both derive their grace from the
 // same value, so the advertised contract and the enforcement never drift apart.
 
+// A positive whole number of seconds from the environment, or the default when
+// unset or empty. Anything else stops the gateway: a typo that fell back to the
+// default would delete objects sooner than the deployment asked.
+const envSeconds = (name: string, fallback: number): number => {
+  const value = process.env[name]?.trim();
+  if (!value) return fallback;
+  if (!/^[1-9][0-9]*$/.test(value)) {
+    throw new Error(
+      `${name} must be a positive whole number of seconds, got "${value}"`
+    );
+  }
+  return Number(value);
+};
+
 // Advertised minimum object timeout, in seconds.
-export const MIN_OBJECT_TIMEOUT_SEC = 300;
+export const MIN_OBJECT_TIMEOUT_SEC = envSeconds('MIN_OBJECT_TIMEOUT_SEC', 300);
 
 // TAMS Timestamp (<seconds>:<nanoseconds>) advertised at GET /service.
 export const MIN_OBJECT_TIMEOUT = `${MIN_OBJECT_TIMEOUT_SEC}:0`;
 
 // How often the allocation GC worker sweeps for expired allocation records.
 export const GC_SWEEP_INTERVAL_SEC = 300;
+
+// How long an upload in parts may run before its allocation record starts to age
+// towards garbage collection. Such an upload is resumable and can far outlast
+// the minimum object timeout.
+export const MULTIPART_UPLOAD_WINDOW_SEC = envSeconds(
+  'MULTIPART_UPLOAD_WINDOW_SEC',
+  12 * 60 * 60
+);

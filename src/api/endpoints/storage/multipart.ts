@@ -17,6 +17,7 @@ import createS3URL from '../../utils/createS3URL';
 import { buildClient, parseObjectId } from '../../utils/deleteS3Objects';
 import ErrorResponse from '../../utils/error-response';
 import httpError from '../../utils/http-error';
+import { MULTIPART_UPLOAD_WINDOW_SEC } from '../../utils/minObjectTimeout';
 import { stores, type Store } from '../../utils/stores';
 
 // Upload of one media object in parts, so that a client on a poor connection can
@@ -31,10 +32,6 @@ const DEFAULT_CONTENT_TYPE = 'video/mp2t';
 // Seconds. Long, because a client may read the object well after it began the
 // upload. A part URL has the default 900 s, in which its PUT must start.
 const GET_URL_TTL = 12 * 60 * 60;
-// How long an upload may run before its allocation record starts to age towards
-// garbage collection. An upload in parts is resumable and can far outlast
-// min_object_timeout, which would otherwise take the record mid-upload.
-const UPLOAD_WINDOW_MS = 12 * 60 * 60 * 1000;
 // Per attempt until the store starts its answer, and for a whole call.
 const REQUEST_TIMEOUT_MS = 30_000;
 const CALL_TIMEOUT_MS = 60_000;
@@ -208,7 +205,7 @@ const multipart: FastifyPluginCallback = (fastify, _, next) => {
             buildAllocation(
               object_id,
               request.params.id,
-              Date.now() + UPLOAD_WINDOW_MS,
+              Date.now() + MULTIPART_UPLOAD_WINDOW_SEC * 1000,
               { anyFlow: true }
             )
           ]

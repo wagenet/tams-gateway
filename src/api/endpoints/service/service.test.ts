@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import fastify, { FastifyInstance } from 'fastify';
 import { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
 import getService from './getService';
@@ -20,6 +20,19 @@ describe('getService', () => {
     expect(body.api_version).toBe('8.1');
     expect(body.min_object_timeout).toBe('300:0');
     expect(body.event_stream_mechanisms).toContainEqual({ name: 'webhooks' });
+    await app.close();
+  });
+
+  it('advertises the configured minimum object timeout', async () => {
+    vi.stubEnv('MIN_OBJECT_TIMEOUT_SEC', '3600');
+    vi.resetModules();
+    const configured = (await import('./getService')).default;
+    vi.unstubAllEnvs();
+    const app = fastify().withTypeProvider<TypeBoxTypeProvider>();
+    app.register(configured);
+    const res = await app.inject({ method: 'GET', url: '/service' });
+
+    expect(res.json().min_object_timeout).toBe('3600:0');
     await app.close();
   });
 

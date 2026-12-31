@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import api from '../../api';
 import { allocationsClient } from '../../../db/client';
@@ -181,6 +182,27 @@ describe('POST /flows/:id/storage/multipart', () => {
           any_flow: true
         })
       ]
+    });
+  });
+
+  it('dates the record by MULTIPART_UPLOAD_WINDOW_SEC', async () => {
+    vi.stubEnv('MULTIPART_UPLOAD_WINDOW_SEC', '60');
+    vi.resetModules();
+    const { default: configured } = await import('./multipart');
+    const { allocationsClient: client } = await import('../../../db/client');
+    const bulk = vi.spyOn(client, 'bulk').mockResolvedValue([]);
+    vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    const own = fastify();
+    own.register(configured);
+    await own.inject({
+      method: 'POST',
+      url: '/flows/f/storage/multipart',
+      payload: {}
+    });
+    await own.close();
+
+    expect(bulk).toHaveBeenCalledWith({
+      docs: [expect.objectContaining({ allocated_at: 61_000 })]
     });
   });
 

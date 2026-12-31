@@ -281,6 +281,19 @@ describe('allocation GC worker', () => {
     logSpy.mockRestore();
   });
 
+  it('waits out a longer MIN_OBJECT_TIMEOUT_SEC before reclaiming', async () => {
+    vi.stubEnv('MIN_OBJECT_TIMEOUT_SEC', '86400');
+    allocations = new FakeAllocations([
+      makeRecord({ allocated_at: Date.now() - 2 * GRACE_MS })
+    ]);
+    const worker = await loadWorker();
+    await worker.__sweepOnce();
+    vi.unstubAllEnvs();
+
+    expect(deleteS3).not.toHaveBeenCalled();
+    expect(allocations.docs.has('bucket/obj-1')).toBe(true);
+  });
+
   it('keeps an object a store failed to delete and deletes it on a later pass', async () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     allocations = new FakeAllocations([makeRecord()]);
