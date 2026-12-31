@@ -29,11 +29,12 @@ const parseObjectId = (
   };
 };
 
-// How long a store may take to accept a connection, and to answer a request.
-// The deletion worker does one thing at a time, so without a limit a store that
-// goes silent would stop every later delete.
+// How long a store may take to accept a connection, and to start its answer.
+// Each attempt has its own limits. The deletion worker does one thing at a time,
+// so without a limit a store that goes silent would stop every later delete.
 const CONNECTION_TIMEOUT_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_ATTEMPTS = 2;
 
 // Build one client per call. Mirrors createS3URL: same S3_ENDPOINT_URL, same
 // env credentials, same region default. forcePathStyle keeps it working against
@@ -48,7 +49,7 @@ const buildClient = (
     region,
     credentials,
     forcePathStyle: true,
-    maxAttempts: 2,
+    maxAttempts: MAX_ATTEMPTS,
     requestHandler: {
       connectionTimeout: CONNECTION_TIMEOUT_MS,
       requestTimeout,
@@ -98,16 +99,28 @@ const deleteFromStore = async (
         (Key) => ({ Key })
       );
 
+      // The client's request timeout ends when the headers arrive, so this limit
+      // on the whole call is what ends an answer that stops partway. It gives
+      // each attempt its own request timeout, less the wait before a retry.
+      const callTimeout = requestTimeout * MAX_ATTEMPTS;
+      const abortSignal = AbortSignal.timeout(callTimeout);
       let response: DeleteObjectsCommandOutput;
       try {
         response = await client.send(
           new DeleteObjectsCommand({
             Bucket: bucket,
             Delete: { Objects: objects, Quiet: false }
-          })
+          }),
+          { abortSignal }
         );
       } catch (err) {
-        const message = `store ${store.id}: ${err instanceof Error ? err.message : String(err)}`;
+        // The SDK reports an abort as "Request aborted", whatever its reason.
+        const reason = abortSignal.aborted
+          ? `timed out after ${callTimeout} ms`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+        const message = `store ${store.id}: ${reason}`;
         for (const object_id of keyToObjectId.values()) {
           result.errors.push({ object_id, message });
         }
