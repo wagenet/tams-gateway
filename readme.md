@@ -252,6 +252,8 @@ Every part but the last must be exactly `part_size` bytes. Then send the same bo
 to `/storage/multipart/complete`; it answers `409` if a part is missing or has the
 wrong size. Both answer `404` once the upload is completed, aborted or expired.
 Pass the same `storage_id` to every call.
+Register the object as a segment within 12 hours of starting the upload;
+after that the gateway may garbage collect it.
 
 Individual flow and source properties can be read and edited without a full
 `PUT`: `GET`/`PUT`/`DELETE /flows/{id}/{property}` for `description`, `label`,

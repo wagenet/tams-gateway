@@ -12,7 +12,8 @@ import DBProperties from '../common/DBProperties';
 export const Allocation = Type.Object({
   object_id: Type.String(),
   flow_id: Type.String(),
-  // Epoch ms at which POST /flows/{id}/storage allocated the object.
+  // Epoch ms from which the garbage collection grace period runs: when the
+  // object was allocated, or for an upload in parts, when its window ends.
   allocated_at: Type.Number()
 });
 
