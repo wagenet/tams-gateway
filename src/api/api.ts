@@ -14,6 +14,7 @@ import getFlow from './endpoints/flows/getFlow';
 import deleteFlow from './endpoints/flows/deleteFlow';
 import listSources from './endpoints/sources/listSources';
 import getSource from './endpoints/sources/getSource';
+import multipart from './endpoints/storage/multipart';
 import postStorage from './endpoints/storage/postStorage';
 import postSegments from './endpoints/segments/postSegments';
 import listSegments from './endpoints/segments/listSegments';
@@ -241,6 +242,7 @@ export default (opts: ApiOptions) => {
   );
 
   api.register(postStorage);
+  api.register(multipart);
   api.register(postSegments);
   api.register(listSegments);
   api.register(deleteSegments);

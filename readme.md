@@ -139,6 +139,10 @@ The gateway exposes the TAMS resources:
 | `GET /sources`                                      | List sources                                              |
 | `GET /sources/{id}`                                 | Get a source                                              |
 | `POST /flows/{id}/storage`                          | Allocate storage and get presigned PUT URLs               |
+| `POST /flows/{id}/storage/multipart`                | Start an upload in parts (not in the TAMS spec)           |
+| `POST /storage/multipart/parts`                     | Get presigned PUT URLs for the parts still missing        |
+| `POST /storage/multipart/complete`                  | Join the stored parts into the object                     |
+| `POST /storage/multipart/abort`                     | Drop an upload and its parts                              |
 | `POST /flows/{id}/segments`                         | Register a segment for a flow                             |
 | `GET /flows/{id}/segments?timerange=[start_end)`    | List a flow's segments, optionally filtered by range      |
 | `DELETE /flows/{id}/segments?timerange=[start_end)` | Delete segments completely covered by the timerange       |
@@ -162,6 +166,17 @@ automatically.
 the `Link: <...>; rel="next"` response header (or pass the `X-Paging-NextKey` value
 back as the `page` query parameter) to read the next page. Responses also carry
 `X-Paging-Limit`, `X-Paging-Count`, `X-Paging-Reverse-Order` and `X-Paging-Timerange`.
+
+To upload an object in parts, `POST /flows/{id}/storage/multipart` (optional
+`content_type` and `storage_id`) returns an `object_id`, an `upload_id` and a
+`get_url` that reads the object once it is complete. Send the first two, the
+object's `size` and a `part_size` of at least 5 MiB (at most 1000 parts) to
+`/storage/multipart/parts`. It returns a presigned `PUT` URL for each part that is
+not stored at its right size, so the same call resumes an interrupted upload.
+Every part but the last must be exactly `part_size` bytes. Then send the same body
+to `/storage/multipart/complete`; it answers `409` if a part is missing or has the
+wrong size. Both answer `404` once the upload is completed, aborted or expired.
+Pass the same `storage_id` to every call.
 
 Individual flow and source properties can be read and edited without a full
 `PUT`: `GET`/`PUT`/`DELETE /flows/{id}/{property}` for `description`, `label`,
