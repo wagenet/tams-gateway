@@ -43,7 +43,10 @@ export const MULTIPART_UPLOAD_WINDOW_SEC = envSeconds(
 // seconds. A client may hold the presigned PUT URL for S3_PUT_URL_TTL, and still
 // has the advertised timeout to register once the upload ends.
 export const allocationGraceSec = (): number => {
-  const configured = Number(process.env.S3_PUT_URL_TTL);
+  // An empty value means unset, as it does where the URL is signed.
+  const configured = Number(
+    process.env.S3_PUT_URL_TTL || DEFAULT_S3_PUT_URL_TTL
+  );
   const putUrlTtl =
     Number.isFinite(configured) && configured >= 0
       ? configured
