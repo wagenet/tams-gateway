@@ -833,6 +833,28 @@ describe('postSegments allocation guard (#126)', () => {
     await app.close();
   });
 
+  // An upload in parts begun before the upgrade may run for hours.
+  it('accepts a record-less object 11 hours after the cutover', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys)
+    );
+    mockClient.find.mockResolvedValue({ docs: [] });
+    allocClient.get.mockResolvedValue({
+      _id: 'cutover',
+      created_at: Date.now() - 11 * 60 * 60 * 1000
+    });
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(201);
+    await app.close();
+  });
+
   it('rejects a record-less, never-registered object past the cutover window', async () => {
     allocClient.fetch.mockImplementation(async ({ keys }) =>
       allocFetchResponse(keys)
