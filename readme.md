@@ -13,13 +13,13 @@
 ## Requirements
 
 Node.js >= 20 ( LTS )  
-A couchDB database (https://app.osaas.io/dashboard/service/apache-couchdb)  
-An S3 Storage (https://app.osaas.io/dashboard/service/minio-minio)
+A couchDB database (https://www.liivo.ai/service/apache-couchdb.html)  
+An S3 Storage (https://www.liivo.ai/service/minio-minio.html)
 
 ## Deploy on Open Source Cloud
 
 TAMS Gateway is available as a managed service on
-[Eyevinn Open Source Cloud](https://app.osaas.io/dashboard/service/eyevinn-tams-gateway),
+[Eyevinn Open Source Cloud](https://www.liivo.ai/service/eyevinn-tams-gateway.html),
 so you can run it without setting up a local environment.
 
 ### Option 1: One-click solution (recommended)
@@ -36,8 +36,8 @@ gateway and is the recommended path.
 If you prefer to provision the pieces yourself, the gateway needs two backing
 services, which you also run on Open Source Cloud:
 
-- A CouchDB database (https://app.osaas.io/dashboard/service/apache-couchdb) for the segment index.
-- An S3-compatible bucket on MinIO (https://app.osaas.io/dashboard/service/minio-minio) for the media segments. The `S3_BUCKET` must already exist.
+- A CouchDB database (https://www.liivo.ai/service/apache-couchdb.html) for the segment index.
+- An S3-compatible bucket on MinIO (https://www.liivo.ai/service/minio-minio.html) for the media segments. The `S3_BUCKET` must already exist.
 
 Create those two first, then deploy the gateway and point it at them with the
 same environment variables shown below. When the gateway runs behind the OSC
@@ -79,6 +79,27 @@ longer than 15 minutes before finishing an upload),
 a flow live), `LIVE_WINDOW_SEC` (default `300`, span in seconds of the live
 HLS playlist DVR window ending at the live edge) and `WEBHOOK_TIMEOUT_MS` (default
 `5000`, per-webhook delivery timeout in milliseconds for outbound event POSTs).
+
+### Background workers
+
+The gateway runs two in-process background workers, started at startup and
+stopped on shutdown. They coordinate across instances through CouchDB leases, so
+it is safe to run several gateway instances.
+
+- **Deletion worker** drains asynchronous Flow Delete Requests (the `202` from
+  `DELETE /flows/{id}` and `DELETE /flows/{id}/segments`) to completion
+  server-side. Tunables: `DELETION_WORKER_POLL_MS` (default `2000`, idle poll
+  interval), `DELETION_WORKER_LEASE_MS` (default `30000`, per-request lease
+  duration) and `DELETION_WORKER_LEASE_RENEW_MS` (default `10000`, lease renewal
+  interval while a deletion runs).
+- **Allocation GC worker** garbage collects Media Objects that were allocated by
+  `POST /flows/{id}/storage` but never registered as Flow Segments, so
+  allocated-but-unregistered objects do not leak. It sweeps for allocation
+  records older than the advertised `min_object_timeout` plus one sweep interval
+  and reclaims each object no surviving segment references. Tunables:
+  `ALLOCATION_GC_POLL_MS` (default `300000`, sweep interval) and
+  `ALLOCATION_GC_LEASE_MS` (default equals the sweep interval, sweep lease
+  duration).
 
 HTTP server timeouts (milliseconds): `KEEP_ALIVE_TIMEOUT_MS` (default `65000`,
 how long an idle keep-alive connection is held open; Node's own default of 5 s is
@@ -191,6 +212,15 @@ Segments are time-addressed using the TAMS timerange format
 `[<seconds>:<nanoseconds>_<seconds>:<nanoseconds>)` (TAI). On startup the
 gateway creates the required CouchDB databases and the segment index
 automatically.
+
+`POST /flows/{id}/storage` records an allocation for every Media Object it hands
+a presigned PUT URL for in a dedicated `allocations` database (keyed by
+`object_id`). `POST /flows/{id}/segments` then only registers an object this flow
+was allocated, or one already registered as a segment in another flow (allowed
+cross-flow reuse); the allocation record is removed when the object is
+registered. Objects allocated just before an upgrade to this behaviour have no
+record, so for a short cutover window after the `allocations` database is first
+created a record-less, never-registered object is still accepted.
 
 `GET /flows/{id}/segments` is paged: pass `limit` to cap the page size, and follow
 the `Link: <...>; rel="next"` response header (or pass the `X-Paging-NextKey` value
@@ -319,10 +349,20 @@ logs a warning at startup when it runs with `NODE_ENV=production` and no
 | -------------------- | ------------------------------ |
 | `pnpm dev`           | Start in watch mode            |
 | `pnpm start`         | Start the server               |
+| `pnpm run migrate`   | Run one-off data migrations    |
 | `pnpm test`          | Run the test suite (Vitest)    |
 | `pnpm run lint`      | Lint with ESLint               |
 | `pnpm run pretty`    | Check formatting with Prettier |
 | `pnpm run typecheck` | Type-check with TypeScript     |
+
+### Upgrading
+
+After upgrading, run `pnpm run migrate` with the server's database environment.
+It applies pending data migrations; rerunning is safe.
+
+Migrations:
+
+- Segment keys: fixes timerange matching for segments with `(` or `]` bounds.
 
 ## Additional Resources
 
@@ -358,7 +398,7 @@ Read our blogs and articles here:
 
 - [Developer blogs](https://dev.to/video)
 - [Medium](https://eyevinntechnology.medium.com)
-- [OSC](https://www.osaas.io)
+- [OSC](https://www.liivo.ai/)
 - [LinkedIn](https://www.linkedin.com/company/eyevinn/)
 
 Want to know more about Eyevinn, contact us at info@eyevinn.se!

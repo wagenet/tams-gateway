@@ -10,11 +10,35 @@ import {
 import fastify, { FastifyInstance } from 'fastify';
 import { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
 
+// Which flow the next POST registers for, so the allocation guard (issue #126)
+// sees each posted object as allocated to the flow it is registered into and
+// takes the happy path. Set by the `post` helper before each injection.
+const guardState = vi.hoisted(() => ({ registerFlow: 'f1' }));
+
 vi.mock('../../../db/client', () => ({
   segmentsClient: {
     find: vi.fn(),
     fetchRevs: vi.fn(),
     bulk: vi.fn()
+  },
+  allocationsClient: {
+    get: vi.fn(),
+    fetch: vi.fn(async ({ keys }: { keys: string[] }) => ({
+      total_rows: 0,
+      offset: 0,
+      rows: keys.map((k) => ({
+        id: k,
+        key: k,
+        doc: {
+          _id: k,
+          _rev: '1-a',
+          object_id: k,
+          flow_id: guardState.registerFlow,
+          allocated_at: 1
+        }
+      }))
+    })),
+    bulk: vi.fn().mockResolvedValue([])
   },
   webhooksClient: { find: vi.fn().mockResolvedValue({ docs: [] }) }
 }));
@@ -25,6 +49,7 @@ vi.mock('../../utils/createS3URL', () => ({
 
 import { segmentsClient } from '../../../db/client';
 import { heldCount } from '../../utils/segmentNotifier';
+import { segmentKeys } from '../../utils/timerange';
 import postSegments from './postSegments';
 import listSegments from './listSegments';
 
@@ -41,6 +66,17 @@ const doc = (startSec: number, endSec: number) => ({
   ts_start: key(startSec),
   ts_end: key(endSec)
 });
+// The same segment with an inclusive end, whose ts_end key is 1ns further on.
+const inclusiveDoc = (startSec: number, endSec: number) => {
+  const timerange = `[${startSec}:0_${endSec}:0]`;
+  const { tsStart, tsEnd } = segmentKeys(timerange);
+  return {
+    ...doc(startSec, endSec),
+    timerange,
+    ts_start: tsStart,
+    ts_end: tsEnd
+  };
+};
 
 // The flow's segments as the mock store holds them; find answers from it.
 let store: ReturnType<typeof doc>[] = [];
@@ -77,6 +113,7 @@ const list = (query: string) =>
   app.inject({ method: 'GET', url: `/flows/f1/segments?${query}` });
 const post = (flow: string, startSec: number, endSec: number) => {
   store.push(doc(startSec, endSec));
+  guardState.registerFlow = flow;
   return app.inject({
     method: 'POST',
     url: `/flows/${flow}/segments`,
@@ -132,6 +169,15 @@ describe('listSegments long-poll', () => {
     expect(res.headers['x-paging-count']).toBe('2');
     expect(res.headers['server-timing']).toContain('held;dur=');
     expect(heldCount()).toBe(0);
+  });
+
+  it('holds when newer_than is the inclusive end of the newest segment', async () => {
+    store = [inclusiveDoc(0, 10)];
+    await build();
+    const pending = list('wait_ms=300&newer_than=10:0');
+    await flush();
+    expect(heldCount()).toBe(1);
+    expect((await pending).statusCode).toBe(200);
   });
 
   it('shutdown releases held waiters at once with the current listing', async () => {
