@@ -154,7 +154,8 @@ const cutoverCreatedAt = async (): Promise<number | undefined> => {
 // miss survives that. No HEAD/GET against object storage.
 //
 // For each distinct object_id:
-//   - an allocation record for THIS flow  -> allowed, record consumed on write;
+//   - an allocation record for THIS flow, or one marked any_flow (an upload in
+//     parts) -> allowed, record consumed on write;
 //   - an allocation record for ANOTHER flow (never registered) -> rejected,
 //     record kept (triage point 2);
 //   - no record but registered as a segment in ANY flow -> allowed (cross-flow
@@ -175,16 +176,23 @@ const runAllocationGuard = async (
   const fetched = await withCouchRetry(() =>
     allocationsClient.fetch({ keys: objectIds })
   );
-  const recordByObject = new Map<string, { flow_id: string; rev: string }>();
+  const recordByObject = new Map<
+    string,
+    { flow_id: string; rev: string; any_flow?: boolean }
+  >();
   for (const row of fetched.rows) {
     // fetch rows are a union of found rows ({ id, doc }) and not_found rows
     // ({ key, error }); keep only rows that carry an allocation doc.
     const r = row as {
       id?: string;
-      doc?: { flow_id?: string; _rev?: string };
+      doc?: { flow_id?: string; _rev?: string; any_flow?: boolean };
     };
     if (r.id && r.doc?.flow_id && r.doc._rev) {
-      recordByObject.set(r.id, { flow_id: r.doc.flow_id, rev: r.doc._rev });
+      recordByObject.set(r.id, {
+        flow_id: r.doc.flow_id,
+        rev: r.doc._rev,
+        any_flow: r.doc.any_flow
+      });
     }
   }
 
@@ -193,7 +201,7 @@ const runAllocationGuard = async (
     const record = recordByObject.get(objectId);
     if (!record) {
       noRecord.push(objectId);
-    } else if (record.flow_id === flowId) {
+    } else if (record.any_flow || record.flow_id === flowId) {
       consumable.set(objectId, record.rev);
     } else {
       rejected.set(

@@ -168,7 +168,7 @@ describe('POST /flows/:id/storage/multipart', () => {
     expect(request.headers['content-type']).toBe('video/mp4');
   });
 
-  it('records that the flow may register the object, for 12 hours', async () => {
+  it('records that any flow may register the object, for 12 hours', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_000);
     const res = await post('/flows/f/storage/multipart', {});
     const { object_id } = res.json();
@@ -177,7 +177,8 @@ describe('POST /flows/:id/storage/multipart', () => {
         expect.objectContaining({
           _id: object_id,
           flow_id: 'f',
-          allocated_at: 43_201_000
+          allocated_at: 43_201_000,
+          any_flow: true
         })
       ]
     });

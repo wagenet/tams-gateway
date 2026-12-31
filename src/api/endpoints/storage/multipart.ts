@@ -201,14 +201,15 @@ const multipart: FastifyPluginCallback = (fastify, _, next) => {
       );
       if (!UploadId)
         throw httpError(502, `store ${store.id}: gave no upload id`);
-      // Without this record the flow could not register the object.
+      // Without this record no flow could register the object.
       await withCouchRetry(() =>
         allocationsClient.bulk({
           docs: [
             buildAllocation(
               object_id,
               request.params.id,
-              Date.now() + UPLOAD_WINDOW_MS
+              Date.now() + UPLOAD_WINDOW_MS,
+              { anyFlow: true }
             )
           ]
         })

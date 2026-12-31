@@ -14,7 +14,11 @@ export const Allocation = Type.Object({
   flow_id: Type.String(),
   // Epoch ms from which the garbage collection grace period runs: when the
   // object was allocated, or for an upload in parts, when its window ends.
-  allocated_at: Type.Number()
+  allocated_at: Type.Number(),
+  // Set when the object may be registered on any flow, not only flow_id: an
+  // upload in parts starts before the client knows the object's format, and so
+  // its flow.
+  any_flow: Type.Optional(Type.Boolean())
 });
 
 export const DBAllocation = Type.Intersect([Allocation, DBProperties]);
@@ -96,10 +100,12 @@ export const buildCutoverMarker = (
 export const buildAllocation = (
   objectId: string,
   flowId: string,
-  allocatedAt: number
+  allocatedAt: number,
+  options?: { anyFlow: boolean }
 ): DBAllocationDoc => ({
   _id: objectId,
   object_id: objectId,
   flow_id: flowId,
-  allocated_at: allocatedAt
+  allocated_at: allocatedAt,
+  ...(options?.anyFlow ? { any_flow: true } : {})
 });

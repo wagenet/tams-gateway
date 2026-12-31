@@ -56,7 +56,10 @@ const allocClient = allocationsClient as unknown as {
 // every other requested id comes back as a not_found row (no record).
 const allocFetchResponse = (
   keys: string[],
-  records: Record<string, { flow_id: string; rev: string }> = {}
+  records: Record<
+    string,
+    { flow_id: string; rev: string; any_flow?: boolean }
+  > = {}
 ) => ({
   total_rows: 0,
   offset: 0,
@@ -70,7 +73,8 @@ const allocFetchResponse = (
             _rev: records[key].rev,
             object_id: key,
             flow_id: records[key].flow_id,
-            allocated_at: 1
+            allocated_at: 1,
+            any_flow: records[key].any_flow
           }
         }
       : { key, error: 'not_found' }
@@ -702,6 +706,27 @@ describe('postSegments allocation guard (#126)', () => {
   });
 
   // C5: an allocation record held by a different flow is rejected and kept.
+  it('registers an upload in parts on a flow other than the allocating one', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys, {
+        'bucket/obj-1': { flow_id: 'flow-1', rev: '1-alloc', any_flow: true }
+      })
+    );
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-2/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(allocClient.bulk).toHaveBeenCalledWith({
+      docs: [{ _id: 'bucket/obj-1', _rev: '1-alloc', _deleted: true }]
+    });
+    await app.close();
+  });
+
   it('rejects an object allocated to a different flow and keeps its record', async () => {
     allocClient.fetch.mockImplementation(async ({ keys }) =>
       allocFetchResponse(keys, {
