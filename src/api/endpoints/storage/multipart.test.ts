@@ -158,6 +158,7 @@ describe('POST /flows/:id/storage/multipart', () => {
     expect(body.object_id).toMatch(/^tams\/[0-9a-f-]{36}$/);
     expect(body.upload_id).toBe('up-1');
     expect(body.get_url.storage_id).toBe(DEFAULT_STORE_ID);
+    expect(body.get_url.presigned).toBe(true);
     const url = new URL(body.get_url.url);
     expect(url.origin + url.pathname).toBe(`${store.url}/${body.object_id}`);
     expect(url.searchParams.get('X-Amz-Expires')).toBe('43200');
@@ -282,6 +283,7 @@ describe('POST /storage/multipart/complete', () => {
     expect(Object.keys(res.json())).toEqual(['get_url']);
     const { get_url } = res.json();
     expect(get_url.storage_id).toBe(DEFAULT_STORE_ID);
+    expect(get_url.presigned).toBe(true);
     const url = new URL(get_url.url);
     expect(url.pathname).toBe('/tams/obj');
     expect(url.searchParams.get('X-Amz-Expires')).toBe('43200');

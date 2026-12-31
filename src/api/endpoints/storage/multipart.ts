@@ -172,7 +172,8 @@ const getUrlFor = async (
   store: Store
 ): Promise<Static<typeof GetUrl>> => ({
   url: await createS3URL('GET', objectId, { expiresIn: GET_URL_TTL }, store),
-  storage_id: store.id
+  storage_id: store.id,
+  presigned: true
 });
 
 const multipart: FastifyPluginCallback = (fastify, _, next) => {
