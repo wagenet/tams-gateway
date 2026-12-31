@@ -25,6 +25,8 @@ class FakeStore {
   extra = '';
   open = true;
   pageSize = 1000;
+  // Answer every part listing as truncated, with the next-page marker at 1.
+  stuck = false;
   fail?: { status: number; code: string; on?: string };
   url = '';
   #server?: Server;
@@ -69,6 +71,11 @@ class FakeStore {
     if (query.has('uploads')) return [200, '<R><UploadId>up-1</UploadId></R>'];
     if (!this.open || query.get('uploadId') !== 'up-1')
       return error(404, 'NoSuchUpload');
+    if (method === 'GET' && this.stuck)
+      return [
+        200,
+        '<R><IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker></R>'
+      ];
     if (method === 'GET') {
       const after = Number(query.get('part-number-marker') ?? 0);
       const rest = [...this.parts].filter(([n]) => n > after);
@@ -223,6 +230,14 @@ describe('POST /storage/multipart/parts', () => {
     ]);
     expect(numbers(await parts())).toEqual([]);
     expect(store.requests).toHaveLength(3);
+  });
+
+  it('gives up when the next-page marker does not advance', async () => {
+    store.stuck = true;
+    const res = await parts();
+    expect(res.statusCode).toBe(502);
+    expect(res.json().message ?? res.body).toContain('stuck at marker 1');
+    expect(store.requests).toHaveLength(2);
   });
 
   it('uses the store named by storage_id', async () => {

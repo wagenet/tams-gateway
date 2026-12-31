@@ -151,7 +151,11 @@ const listParts = async (
         parts.set(number, part);
     }
     // Some stores send a marker with the last page too.
-    PartNumberMarker = page.IsTruncated ? page.NextPartNumberMarker : undefined;
+    const next = page.IsTruncated ? page.NextPartNumberMarker : undefined;
+    // A marker that does not move forward would list the same page again.
+    if (next && !(Number(next) > Number(PartNumberMarker ?? 0)))
+      throw new Error(`part listing stuck at marker ${next}`);
+    PartNumberMarker = next;
   } while (PartNumberMarker);
   return parts;
 };

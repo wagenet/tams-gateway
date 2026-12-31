@@ -53,4 +53,19 @@ describe('createS3URL', () => {
     expect(url).toContain('X-Amz-Signature');
     expect(url).not.toContain('undefined');
   });
+
+  it('keeps the query of an object_id, under the added parameters', async () => {
+    process.env.S3_ENDPOINT_URL = 'https://minio.example.com';
+    const get = new URL(await createS3URL('GET', 'tams/x?versionId=v'));
+    expect(get.pathname).toBe('/tams/x');
+    expect(get.searchParams.get('versionId')).toBe('v');
+    const put = new URL(
+      await createS3URL('PUT', 'tams/x?versionId=v&partNumber=9', {
+        query: { partNumber: '1', uploadId: 'u' }
+      })
+    );
+    expect(put.searchParams.get('versionId')).toBe('v');
+    expect(put.searchParams.getAll('partNumber')).toEqual(['1']);
+    expect(put.searchParams.get('uploadId')).toBe('u');
+  });
 });
