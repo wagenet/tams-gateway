@@ -9,7 +9,10 @@ import {
 import { Static, Type } from '@sinclair/typebox';
 import { FastifyPluginCallback } from 'fastify';
 import { v4 as uuidv4 } from 'uuid';
+import { allocationsClient } from '../../../db/client';
+import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
 import GetUrl from '../../../db/schemas/storage/GetUrl';
+import withCouchRetry from '../../../db/withCouchRetry';
 import createS3URL from '../../utils/createS3URL';
 import { buildClient, parseObjectId } from '../../utils/deleteS3Objects';
 import ErrorResponse from '../../utils/error-response';
@@ -17,9 +20,9 @@ import httpError from '../../utils/http-error';
 import { stores, type Store } from '../../utils/stores';
 
 // Upload of one media object in parts, so that a client on a poor connection can
-// resume. Not in the TAMS spec. The gateway keeps no record of an upload: the
-// client passes back its object_id, upload_id and storage_id, and the store knows
-// which parts it holds.
+// resume. Not in the TAMS spec. The gateway keeps no state of an upload beyond the
+// object's allocation record: the client passes back its object_id, upload_id and
+// storage_id, and the store knows which parts it holds.
 
 // The smallest part S3 accepts anywhere but at the end.
 const MIN_PART_SIZE = 5 * 1024 * 1024;
@@ -193,6 +196,12 @@ const multipart: FastifyPluginCallback = (fastify, _, next) => {
       );
       if (!UploadId)
         throw httpError(502, `store ${store.id}: gave no upload id`);
+      // Without this record the flow could not register the object.
+      await withCouchRetry(() =>
+        allocationsClient.bulk({
+          docs: [buildAllocation(object_id, request.params.id, Date.now())]
+        })
+      );
       reply.code(201).send({
         object_id,
         upload_id: UploadId,

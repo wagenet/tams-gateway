@@ -2,6 +2,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import api from '../../api';
+import { allocationsClient } from '../../../db/client';
 import { DEFAULT_STORE_ID, SECONDARY_STORE_ID } from '../../utils/stores';
 
 const MIB = 1024 * 1024;
@@ -101,6 +102,7 @@ const entry = (n: number, size: number, etag: string, day: string): string =>
 let store: FakeStore;
 let second: FakeStore;
 let app: ReturnType<typeof api>;
+let allocate: ReturnType<typeof vi.spyOn>;
 
 beforeEach(async () => {
   store = await new FakeStore().start();
@@ -112,11 +114,13 @@ beforeEach(async () => {
   vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', second.url);
   vi.stubEnv('S3_SECONDARY_ACCESS_KEY_ID', 'second');
   vi.stubEnv('S3_SECONDARY_SECRET_ACCESS_KEY', 'test');
+  allocate = vi.spyOn(allocationsClient, 'bulk').mockResolvedValue([]);
   app = api({ title: 'test', apiToken: TOKEN, enableUi: false });
 });
 
 afterEach(async () => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   store.stop();
   second.stop();
   await app.close();
@@ -161,6 +165,14 @@ describe('POST /flows/:id/storage/multipart', () => {
     const [request] = store.requests;
     expect(request.path).toBe(`/${body.object_id}`);
     expect(request.headers['content-type']).toBe('video/mp4');
+  });
+
+  it('records that the flow may register the object', async () => {
+    const res = await post('/flows/f/storage/multipart', {});
+    const { object_id } = res.json();
+    expect(allocate).toHaveBeenCalledWith({
+      docs: [expect.objectContaining({ _id: object_id, flow_id: 'f' })]
+    });
   });
 
   it('defaults to MPEG-TS', async () => {
