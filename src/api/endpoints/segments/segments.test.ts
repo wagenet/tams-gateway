@@ -11,6 +11,13 @@ vi.mock('../../../db/client', () => ({
     fetchRevs: vi.fn(),
     bulk: vi.fn()
   },
+  // Allocation guard (issue #126): fetch the records by object_id, read the
+  // cutover marker, and bulk-delete consumed records.
+  allocationsClient: {
+    get: vi.fn(),
+    fetch: vi.fn(),
+    bulk: vi.fn()
+  },
   // notifyWebhooks queries this; no subscribers in these tests.
   webhooksClient: { find: vi.fn().mockResolvedValue({ docs: [] }) }
 }));
@@ -19,7 +26,13 @@ vi.mock('../../utils/createS3URL', () => ({
   default: vi.fn(async () => 'https://s3.example/signed')
 }));
 
-import { segmentsClient } from '../../../db/client';
+import {
+  segmentsClient,
+  allocationsClient,
+  webhooksClient
+} from '../../../db/client';
+import { invalidateWebhookCache } from '../../utils/notifyWebhooks';
+import createS3URL from '../../utils/createS3URL';
 import postSegments from './postSegments';
 import { DEFAULT_STORE_ID, SECONDARY_STORE_ID } from '../../utils/stores';
 import listSegments from './listSegments';
@@ -30,6 +43,50 @@ const mockClient = segmentsClient as unknown as {
   find: Mock;
   fetchRevs: Mock;
   bulk: Mock;
+};
+
+const allocClient = allocationsClient as unknown as {
+  get: Mock;
+  fetch: Mock;
+  bulk: Mock;
+};
+
+// A POST _all_docs (fetch, include_docs) response for the allocations database.
+// `records` supplies the allocation doc (flow_id + rev) for specific object_ids;
+// every other requested id comes back as a not_found row (no record).
+const allocFetchResponse = (
+  keys: string[],
+  records: Record<string, { flow_id: string; rev: string }> = {}
+) => ({
+  total_rows: 0,
+  offset: 0,
+  rows: keys.map((key) =>
+    records[key]
+      ? {
+          id: key,
+          key,
+          doc: {
+            _id: key,
+            _rev: records[key].rev,
+            object_id: key,
+            flow_id: records[key].flow_id,
+            allocated_at: 1
+          }
+        }
+      : { key, error: 'not_found' }
+  )
+});
+
+// Default guard setup: every requested object is allocated to `flowId` (the
+// happy registration path). Individual tests override allocClient.fetch for the
+// cross-flow, reuse and cutover cases.
+const allocatedTo = (flowId: string, rev = '1-alloc') => {
+  allocClient.fetch.mockImplementation(async ({ keys }: { keys: string[] }) =>
+    allocFetchResponse(
+      keys,
+      Object.fromEntries(keys.map((k) => [k, { flow_id: flowId, rev }]))
+    )
+  );
 };
 
 // A timerange with a start makes two find calls: first a lookup of the first
@@ -93,12 +150,113 @@ const buildApp = (plugin: FastifyPluginCallback): FastifyInstance => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Default: the object being registered was allocated to flow-1, so the guard
+  // takes the happy path (one allocations fetch, no segments $in, no marker
+  // read) and the segment writes as before.
+  allocatedTo('flow-1');
+  allocClient.bulk.mockResolvedValue([]);
+  allocClient.get.mockResolvedValue(undefined);
 });
 
 describe('postSegments', () => {
+  it('replies without waiting for a slow webhook', async () => {
+    invalidateWebhookCache();
+    const find = webhooksClient.find as unknown as Mock;
+    find.mockResolvedValueOnce({
+      docs: [
+        {
+          id: 'wh-1',
+          url: 'https://hook.example.com/x',
+          events: ['flows/segments_added'],
+          status: 'started'
+        }
+      ]
+    });
+    // The subscriber answers only when told; the POST must complete before.
+    let answer!: () => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve({ ok: true, status: 200 });
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const id = 'flow-1:00000000000000000000:bucket/obj-1';
+      mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+      });
+      expect(res.statusCode).toBe(201);
+      // Delivery was still started, just not awaited.
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      // Let the delivery finish so close() (which now drains it) returns.
+      answer();
+      await app.close();
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWebhookCache();
+    }
+  });
+
+  it('shutdown waits for an in-flight webhook delivery', async () => {
+    invalidateWebhookCache();
+    const find = webhooksClient.find as unknown as Mock;
+    find.mockResolvedValueOnce({
+      docs: [
+        {
+          id: 'wh-1',
+          url: 'https://hook.example.com/x',
+          events: ['flows/segments_added'],
+          status: 'started'
+        }
+      ]
+    });
+    let finish!: () => void;
+    let delivered = false;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          finish = () => {
+            delivered = true;
+            resolve({ ok: true, status: 200 });
+          };
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const id = 'flow-1:00000000000000000000:bucket/obj-1';
+      mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+      });
+      expect(res.statusCode).toBe(201);
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+      let closed = false;
+      const closing = app.close().then(() => {
+        closed = true;
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      // close() is still waiting for the delivery.
+      expect(closed).toBe(false);
+      finish();
+      await closing;
+      expect(delivered).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWebhookCache();
+    }
+  });
+
   it('upserts a new segment with derived flow_id and keys', async () => {
     const id = 'flow-1:00000000000000000000:bucket/obj-1';
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
     mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
 
     const app = buildApp(postSegments);
@@ -109,7 +267,8 @@ describe('postSegments', () => {
     });
 
     expect(res.statusCode).toBe(201);
-    // One bulk write, not a per-segment insert loop.
+    // One bulk write and no rev lookup, not a per-segment insert loop.
+    expect(mockClient.fetchRevs).not.toHaveBeenCalled();
     expect(mockClient.bulk).toHaveBeenCalledTimes(1);
     expect(mockClient.insert).not.toHaveBeenCalled();
     const docs = mockClient.bulk.mock.calls[0][0].docs;
@@ -125,12 +284,35 @@ describe('postSegments', () => {
     await app.close();
   });
 
+  it('keeps the start as written in the id of an exclusive-start segment', async () => {
+    // Ids predate key normalisation, so they must not move with ts_start.
+    const id = 'flow-1:00000000010000000000:bucket/obj-1';
+    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+    mockClient.bulk.mockResolvedValue([{ id, rev: '1-new' }]);
+
+    const app = buildApp(postSegments);
+    await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '(10:0_12:0)' }
+    });
+
+    const [doc] = mockClient.bulk.mock.calls[0][0].docs;
+    expect(doc._id).toBe(id);
+    expect(doc.ts_start).toBe('00000000010000000001');
+    await app.close();
+  });
+
   it('reuses the revision when the segment already exists (re-post upserts)', async () => {
     const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id, error: 'conflict', reason: 'Document update conflict.' }
+      ])
+      .mockResolvedValueOnce([{ id, rev: '3-def' }]);
     mockClient.fetchRevs.mockResolvedValue(
       allDocsResponse([id], { [id]: { rev: '2-abc' } })
     );
-    mockClient.bulk.mockResolvedValue([{ id, rev: '3-def' }]);
 
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -140,9 +322,13 @@ describe('postSegments', () => {
     });
 
     expect(res.statusCode).toBe(201);
-    // The current rev from _all_docs is carried into the bulk doc so the
-    // re-post upserts rather than conflicting.
-    expect(mockClient.bulk.mock.calls[0][0].docs[0]._rev).toBe('2-abc');
+    // The first write conflicts; the current rev is fetched for that doc only
+    // and carried into one retry, so the re-post upserts as before.
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    expect(mockClient.bulk.mock.calls[0][0].docs[0]._rev).toBeUndefined();
+    expect(mockClient.fetchRevs).toHaveBeenCalledTimes(1);
+    expect(mockClient.fetchRevs.mock.calls[0][0].keys).toEqual([id]);
+    expect(mockClient.bulk.mock.calls[1][0].docs[0]._rev).toBe('2-abc');
     await app.close();
   });
 
@@ -151,10 +337,14 @@ describe('postSegments', () => {
     // _all_docs returns the tombstone row for a deleted id: value carries the
     // rev and deleted: true. A plain GET would have 404'd, dropping the rev and
     // forcing a conflict on insert.
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id, error: 'conflict', reason: 'Document update conflict.' }
+      ])
+      .mockResolvedValueOnce([{ id, rev: '6-recreated' }]);
     mockClient.fetchRevs.mockResolvedValue(
       allDocsResponse([id], { [id]: { rev: '5-deleted', deleted: true } })
     );
-    mockClient.bulk.mockResolvedValue([{ id, rev: '6-recreated' }]);
 
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -165,7 +355,24 @@ describe('postSegments', () => {
 
     expect(res.statusCode).toBe(201);
     // The tombstone rev is carried so CouchDB resurrects the doc instead of 409.
-    expect(mockClient.bulk.mock.calls[0][0].docs[0]._rev).toBe('5-deleted');
+    expect(mockClient.bulk.mock.calls[1][0].docs[0]._rev).toBe('5-deleted');
+    await app.close();
+  });
+
+  it('stores a registered_at write time and reports Server-Timing', async () => {
+    const before = Date.now();
+    mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(201);
+    const doc = mockClient.bulk.mock.calls[0][0].docs[0];
+    expect(doc.registered_at).toBeGreaterThanOrEqual(before);
+    expect(doc.registered_at).toBeLessThanOrEqual(Date.now());
+    expect(res.headers['server-timing']).toMatch(/^bulk;dur=\d/);
     await app.close();
   });
 
@@ -188,7 +395,6 @@ describe('postSegments', () => {
       'flow-1:00000000000000000000:bucket/obj-1',
       'flow-1:00000000010000000000:bucket/obj-2'
     ];
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse(ids));
     mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
 
     const app = buildApp(postSegments);
@@ -203,10 +409,15 @@ describe('postSegments', () => {
 
     expect(res.statusCode).toBe(201);
     expect(res.body).toBe('');
-    // Two segments, still exactly one round-trip each for read and write.
-    expect(mockClient.fetchRevs).toHaveBeenCalledTimes(1);
+    // Fresh segments: exactly one CouchDB call, no rev lookup.
+    expect(mockClient.fetchRevs).not.toHaveBeenCalled();
     expect(mockClient.bulk).toHaveBeenCalledTimes(1);
-    expect(mockClient.fetchRevs.mock.calls[0][0].keys).toEqual(ids);
+    expect(mockClient.get).not.toHaveBeenCalled();
+    expect(mockClient.insert).not.toHaveBeenCalled();
+    expect(mockClient.find).not.toHaveBeenCalled();
+    expect(
+      mockClient.bulk.mock.calls[0][0].docs.map((d: { _id: string }) => d._id)
+    ).toEqual(ids);
     expect(mockClient.bulk.mock.calls[0][0].docs).toHaveLength(2);
     await app.close();
   });
@@ -216,13 +427,20 @@ describe('postSegments', () => {
       'flow-1:00000000000000000000:bucket/obj-1',
       'flow-1:00000000010000000000:bucket/obj-2'
     ];
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse(ids));
     // First doc conflicts, second succeeds. Per-doc bulk errors map to
     // failed_segments while the batch as a whole still resolves.
-    mockClient.bulk.mockResolvedValue([
-      { id: ids[0], error: 'conflict', reason: 'Document update conflict.' },
-      { id: ids[1], rev: '1-ok' }
-    ]);
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id: ids[0], error: 'conflict', reason: 'Document update conflict.' },
+        { id: ids[1], rev: '1-ok' }
+      ])
+      // The conflicting doc is retried once; it conflicts again and fails.
+      .mockResolvedValueOnce([
+        { id: ids[0], error: 'conflict', reason: 'Document update conflict.' }
+      ]);
+    mockClient.fetchRevs.mockResolvedValue(
+      allDocsResponse([ids[0]], { [ids[0]]: { rev: '2-abc' } })
+    );
 
     const app = buildApp(postSegments);
     const res = await app.inject({
@@ -241,12 +459,61 @@ describe('postSegments', () => {
     expect(body.failed_segments[0].error.summary).toBe(
       'Document update conflict.'
     );
+    // Only the conflicting doc was looked up and retried.
+    expect(mockClient.fetchRevs.mock.calls[0][0].keys).toEqual([ids[0]]);
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    expect(mockClient.bulk.mock.calls[1][0].docs).toHaveLength(1);
+    await app.close();
+  });
+
+  it('retries a conflicting doc once without a rev when no rev row exists', async () => {
+    const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    mockClient.bulk
+      .mockResolvedValueOnce([
+        { id, error: 'conflict', reason: 'Document update conflict.' }
+      ])
+      .mockResolvedValueOnce([{ id, rev: '1-new' }]);
+    // The doc vanished between the write and the rev lookup: not_found row.
+    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
+    expect(mockClient.bulk.mock.calls[1][0].docs[0]._rev).toBeUndefined();
+    await app.close();
+  });
+
+  it('reports the real error when the rev-less retry still conflicts', async () => {
+    const id = 'flow-1:00000000000000000000:bucket/obj-1';
+    const conflict = [
+      { id, error: 'conflict', reason: 'Document update conflict.' }
+    ];
+    mockClient.bulk
+      .mockResolvedValueOnce(conflict)
+      .mockResolvedValueOnce(conflict);
+    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().failed_segments[0].error.summary).toBe(
+      'Document update conflict.'
+    );
+    expect(mockClient.bulk).toHaveBeenCalledTimes(2);
     await app.close();
   });
 
   it('fails only the bad timerange and bulk-writes the rest', async () => {
     const goodId = 'flow-1:00000000000000000000:bucket/obj-1';
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([goodId]));
     mockClient.bulk.mockResolvedValue([{ id: goodId, rev: '1-ok' }]);
 
     const app = buildApp(postSegments);
@@ -276,8 +543,6 @@ describe('postSegments', () => {
   });
 
   it('fails the whole batch with 200 when the bulk write throws after retries', async () => {
-    const id = 'flow-1:00000000000000000000:bucket/obj-1';
-    mockClient.fetchRevs.mockResolvedValue(allDocsResponse([id]));
     mockClient.bulk.mockRejectedValue(new Error('service unavailable'));
 
     const app = buildApp(postSegments);
@@ -292,6 +557,264 @@ describe('postSegments', () => {
     expect(body.failed_segments).toHaveLength(1);
     expect(body.failed_segments[0].object_id).toBe('bucket/obj-1');
     expect(body.failed_segments[0].error.summary).toBe('service unavailable');
+    await app.close();
+  });
+});
+
+describe('postSegments allocation guard (#126)', () => {
+  // Default cutover window with S3_PUT_URL_TTL unset: max(300 + 300, 900) = 900s.
+  const WINDOW_MS = 900_000;
+  const SEGMENT = { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' };
+
+  beforeEach(() => {
+    delete process.env.S3_PUT_URL_TTL;
+    mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
+  });
+
+  // C2: an object allocated for the same flow registers and its record is consumed.
+  it('registers a same-flow allocated object and deletes its record', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys, {
+        'bucket/obj-1': { flow_id: 'flow-1', rev: '1-alloc' }
+      })
+    );
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(201);
+    // Bulk by design: one allocations fetch, no segments $in (no misses), one
+    // allocations bulk-delete (criterion 9). No object-storage access (c8).
+    expect(allocClient.fetch).toHaveBeenCalledTimes(1);
+    expect(mockClient.find).not.toHaveBeenCalled();
+    expect(createS3URL).not.toHaveBeenCalled();
+    expect(allocClient.bulk).toHaveBeenCalledTimes(1);
+    const deleted = allocClient.bulk.mock.calls[0][0].docs;
+    expect(deleted).toEqual([
+      { _id: 'bucket/obj-1', _rev: '1-alloc', _deleted: true }
+    ]);
+    await app.close();
+  });
+
+  // C3 (single): an id with neither a record nor a registration, outside the
+  // cutover window, returns 400 with an error body and writes nothing.
+  it('rejects a never-allocated single segment with 400 outside the cutover window', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys)
+    );
+    mockClient.find.mockResolvedValue({ docs: [] });
+    allocClient.get.mockResolvedValue({
+      _id: 'cutover',
+      created_at: Date.now() - WINDOW_MS - 1
+    });
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(400);
+    const body = res.json();
+    expect(body.type).toBe('RegistrationError');
+    expect(body.summary).toContain('was not allocated for flow flow-1');
+    expect(typeof body.time).toBe('string');
+    // Nothing written, no record consumed.
+    expect(mockClient.bulk).not.toHaveBeenCalled();
+    expect(allocClient.bulk).not.toHaveBeenCalled();
+    // One allocations fetch, one segments $in for the miss only.
+    expect(allocClient.fetch).toHaveBeenCalledTimes(1);
+    expect(mockClient.find).toHaveBeenCalledTimes(1);
+    expect(mockClient.find.mock.calls[0][0].selector).toEqual({
+      object_id: { $in: ['bucket/obj-1'] }
+    });
+    await app.close();
+  });
+
+  // C3 (bulk): the never-allocated id fails via failed_segments while the rest
+  // of the batch still registers.
+  it('fails only the never-allocated id in a batch and registers the rest', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys, {
+        'bucket/obj-1': { flow_id: 'flow-1', rev: '1-alloc' }
+      })
+    );
+    // The miss (obj-2) is not registered anywhere.
+    mockClient.find.mockResolvedValue({ docs: [] });
+    allocClient.get.mockResolvedValue({
+      _id: 'cutover',
+      created_at: Date.now() - WINDOW_MS - 1
+    });
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: [
+        { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' },
+        { object_id: 'bucket/obj-2', timerange: '[10:0_20:0)' }
+      ]
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.failed_segments).toHaveLength(1);
+    expect(body.failed_segments[0].object_id).toBe('bucket/obj-2');
+    // Only the allowed segment was written.
+    expect(mockClient.bulk).toHaveBeenCalledTimes(1);
+    const written = mockClient.bulk.mock.calls[0][0].docs.map(
+      (d: { object_id: string }) => d.object_id
+    );
+    expect(written).toEqual(['bucket/obj-1']);
+    await app.close();
+  });
+
+  // C4: an object already registered as a segment in any flow is accepted as
+  // cross-flow reuse (and a re-post after record consumption still succeeds).
+  it('registers an object already stored as a segment in another flow', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys)
+    );
+    // No record, but a segment already references the object somewhere.
+    mockClient.find.mockResolvedValue({
+      docs: [{ object_id: 'bucket/obj-1' }]
+    });
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-2/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(201);
+    // Reuse is allowed via the existing registration; the marker is never read
+    // and no record is consumed (there was none).
+    expect(allocClient.get).not.toHaveBeenCalled();
+    expect(allocClient.bulk).not.toHaveBeenCalled();
+    expect(mockClient.find).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
+  // C5: an allocation record held by a different flow is rejected and kept.
+  it('rejects an object allocated to a different flow and keeps its record', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys, {
+        'bucket/obj-1': { flow_id: 'flow-1', rev: '1-alloc' }
+      })
+    );
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-2/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().summary).toContain('allocated to another flow');
+    // A different-flow record is a definitive reject: no segments $in, nothing
+    // written, record not consumed.
+    expect(mockClient.find).not.toHaveBeenCalled();
+    expect(mockClient.bulk).not.toHaveBeenCalled();
+    expect(allocClient.bulk).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  // C6: two segments in one batch referencing the same freshly allocated object
+  // both register, consuming the single record once.
+  it('registers two segments that reuse one freshly allocated object', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys, {
+        'bucket/obj-1': { flow_id: 'flow-1', rev: '1-alloc' }
+      })
+    );
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: [
+        { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' },
+        { object_id: 'bucket/obj-1', timerange: '[10:0_20:0)' }
+      ]
+    });
+
+    expect(res.statusCode).toBe(201);
+    // One fetch for the single distinct object; both segments written.
+    expect(allocClient.fetch.mock.calls[0][0].keys).toEqual(['bucket/obj-1']);
+    expect(mockClient.bulk.mock.calls[0][0].docs).toHaveLength(2);
+    // The one record is deleted once.
+    expect(allocClient.bulk).toHaveBeenCalledTimes(1);
+    expect(allocClient.bulk.mock.calls[0][0].docs).toHaveLength(1);
+    await app.close();
+  });
+
+  // C7: cutover window, tested on both sides of the boundary.
+  it('accepts a record-less, never-registered object inside the cutover window', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys)
+    );
+    mockClient.find.mockResolvedValue({ docs: [] });
+    allocClient.get.mockResolvedValue({
+      _id: 'cutover',
+      created_at: Date.now()
+    });
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
+  it('rejects a record-less, never-registered object past the cutover window', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys)
+    );
+    mockClient.find.mockResolvedValue({ docs: [] });
+    allocClient.get.mockResolvedValue({
+      _id: 'cutover',
+      created_at: Date.now() - WINDOW_MS - 1000
+    });
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(mockClient.bulk).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('rejects a record-less object when the cutover marker is missing (fail closed)', async () => {
+    allocClient.fetch.mockImplementation(async ({ keys }) =>
+      allocFetchResponse(keys)
+    );
+    mockClient.find.mockResolvedValue({ docs: [] });
+    allocClient.get.mockResolvedValue(undefined);
+
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: SEGMENT
+    });
+
+    expect(res.statusCode).toBe(400);
     await app.close();
   });
 });
@@ -325,7 +848,7 @@ describe('listSegments', () => {
   });
 
   it('lists a URL per store, the default store first', async () => {
-    process.env.S3_SECONDARY_ENDPOINT_URL = 'https://second.example.com';
+    vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', 'https://second.example.com');
     mockWindowFind({
       lookupTsStart: '00000000000000000000',
       docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
@@ -336,12 +859,76 @@ describe('listSegments', () => {
       method: 'GET',
       url: '/flows/flow-1/segments?timerange=[0:0_10:0)'
     });
-    delete process.env.S3_SECONDARY_ENDPOINT_URL;
+    vi.unstubAllEnvs();
 
     const [segment] = res.json();
     expect(
       segment.get_urls.map((u: { storage_id: string }) => u.storage_id)
     ).toEqual([DEFAULT_STORE_ID, SECONDARY_STORE_ID]);
+    await app.close();
+  });
+
+  it('reports step timings and never exposes registered_at', async () => {
+    mockWindowFind({
+      docs: [
+        {
+          object_id: 'bucket/obj-1',
+          timerange: '[0:0_10:0)',
+          registered_at: Date.now() - 50
+        }
+      ]
+    });
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['server-timing']).toMatch(
+      /^window;dur=[\d.]+, find;dur=[\d.]+, sign;dur=[\d.]+$/
+    );
+    expect(JSON.stringify(res.json())).not.toContain('registered_at');
+    await app.close();
+  });
+
+  it.each(['', '?presigned=true'])(
+    'marks the get_urls as presigned for %s',
+    async (query) => {
+      mockWindowFind({
+        docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
+      });
+
+      const app = buildApp(listSegments);
+      const res = await app.inject({
+        method: 'GET',
+        url: `/flows/flow-1/segments${query}`
+      });
+
+      expect(res.json()[0].get_urls).toEqual([
+        {
+          url: 'https://s3.example/signed',
+          storage_id: DEFAULT_STORE_ID,
+          presigned: true
+        }
+      ]);
+      await app.close();
+    }
+  );
+
+  it('returns no get_urls, unsigned, for presigned=false', async () => {
+    // Every URL the gateway serves is presigned, so none match.
+    mockWindowFind({
+      docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?presigned=false'
+    });
+
+    expect(res.json()[0].get_urls).toEqual([]);
+    expect(createS3URL).not.toHaveBeenCalled();
     await app.close();
   });
 
@@ -400,7 +987,8 @@ describe('listSegments', () => {
       $lt: '00000000015000000000',
       $gte: '00000000000000000000'
     });
-    expect(selector.ts_end).toEqual({ $gt: '00000000005000000000' });
+    // An exclusive start "(5:0" begins at 5:0 + 1ns.
+    expect(selector.ts_end).toEqual({ $gt: '00000000005000000001' });
     await app.close();
   });
 
@@ -479,6 +1067,8 @@ describe('listSegments', () => {
   });
 
   it('sorts descending for reverse_order=true (newest first, enables span discovery)', async () => {
+    // The plain CouchDB path; the in-memory live edge has its own tests.
+    process.env.SEGMENT_LIVE_CACHE = 'false';
     mockClient.find.mockResolvedValue({ docs: [] });
 
     const app = buildApp(listSegments);
@@ -486,6 +1076,7 @@ describe('listSegments', () => {
       method: 'GET',
       url: '/flows/flow-1/segments?reverse_order=true&limit=1'
     });
+    delete process.env.SEGMENT_LIVE_CACHE;
 
     expect(res.statusCode).toBe(200);
     expect(mockClient.find.mock.calls[0][0].sort).toEqual([
@@ -552,6 +1143,51 @@ describe('listSegments paging', () => {
     expect(res.headers['link']).toBe(
       `</flows/flow-1/segments?limit=2&page=${expectedKey}>; rel="next"`
     );
+    await app.close();
+  });
+
+  it('rejects a non-numeric page cursor with 400 and runs no query', async () => {
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[0:0_100:0)&reverse_order=true&page=~'
+    });
+
+    // Schema validation rejects the cursor before the handler runs, so CouchDB
+    // is never asked with a contradictory ts_start range (#139). The wire body
+    // ({ code, message }) is shaped by the global error handler, as for every
+    // other querystring validation 400; see the malformed-timerange tests.
+    expect(res.statusCode).toBe(400);
+    expect(mockClient.find).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('rejects a page cursor the gateway could not have issued (not 20 digits)', async () => {
+    const app = buildApp(listSegments);
+    // A short numeric string is not a key toKey ever emits (keys are always
+    // zero-padded to 20 digits), so it is rejected like any other foreign cursor.
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?page=123'
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(mockClient.find).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('keeps presigned in the Link header', async () => {
+    mockClient.find.mockResolvedValue({
+      docs: [docAt(0), docAt(2), docAt(4)]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?limit=2&presigned=false'
+    });
+
+    expect(res.headers['link']).toContain('presigned=false');
     await app.close();
   });
 
@@ -683,8 +1319,7 @@ describe('listSegments paging', () => {
     [
       'at the first segment of the window, descending',
       `[5:0_15:0)&reverse_order=true&page=${tsKey(4)}`
-    ],
-    ['that is not a number', '[5:0_15:0)&page=~']
+    ]
   ])('queries for a cursor %s', async (_name, query) => {
     mockWindowFind({ lookupTsStart: tsKey(4) });
 
@@ -785,6 +1420,22 @@ describe('listSegments window lookup', () => {
     await app.close();
   });
 
+  it.each(['()', '[500:0_500:0)', '[510:0_500:0)'])(
+    'returns an empty list without any query for the empty timerange %s',
+    async (timerange) => {
+      const app = buildApp(listSegments);
+      const res = await app.inject({
+        method: 'GET',
+        url: `/flows/flow-1/segments?timerange=${timerange}`
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual([]);
+      expect(findCalls()).toHaveLength(0);
+      await app.close();
+    }
+  );
+
   it('does no lookup without a timerange or when the timerange has no start', async () => {
     mockWindowFind();
     const app = buildApp(listSegments);
@@ -816,6 +1467,142 @@ describe('listSegments window lookup', () => {
     expect(lookupQuery()?.selector.ts_end).toEqual({
       $gt: '00000000010000000000'
     });
+    await app.close();
+  });
+});
+
+describe('ts_offset round-trip (#165)', () => {
+  const TS_OFFSET = '1797682355:123456789';
+
+  beforeEach(() => {
+    mockClient.bulk.mockImplementation(async ({ docs }) => bulkOk(docs));
+  });
+
+  it('stores ts_offset on the segment document when registered', async () => {
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: {
+        object_id: 'bucket/obj-1',
+        timerange: '[0:0_10:0)',
+        ts_offset: TS_OFFSET
+      }
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk.mock.calls[0][0].docs[0].ts_offset).toBe(TS_OFFSET);
+    await app.close();
+  });
+
+  it('stores a negative ts_offset verbatim (opaque signed timestamp)', async () => {
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: {
+        object_id: 'bucket/obj-1',
+        timerange: '[0:0_10:0)',
+        ts_offset: '-100:0'
+      }
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk.mock.calls[0][0].docs[0].ts_offset).toBe('-100:0');
+    await app.close();
+  });
+
+  it('stores no ts_offset when the field is omitted', async () => {
+    const app = buildApp(postSegments);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-1/segments',
+      payload: { object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(mockClient.bulk.mock.calls[0][0].docs[0].ts_offset).toBeUndefined();
+    await app.close();
+  });
+
+  it.each(['1:2:3', '01:0', '1:1234567890', 'abc'])(
+    'rejects a malformed ts_offset %j with 400 at body validation',
+    async (badOffset) => {
+      const app = buildApp(postSegments);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/flows/flow-1/segments',
+        payload: {
+          object_id: 'bucket/obj-1',
+          timerange: '[0:0_10:0)',
+          ts_offset: badOffset
+        }
+      });
+
+      // The body schema's Timestamp pattern rejects it before the handler runs.
+      expect(res.statusCode).toBe(400);
+      expect(mockClient.bulk).not.toHaveBeenCalled();
+      await app.close();
+    }
+  );
+
+  it('returns ts_offset from GET when the stored segment has one', async () => {
+    mockWindowFind({
+      docs: [
+        {
+          object_id: 'bucket/obj-1',
+          timerange: '[0:0_10:0)',
+          ts_offset: TS_OFFSET
+        }
+      ]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()[0].ts_offset).toBe(TS_OFFSET);
+    await app.close();
+  });
+
+  it('returns a negative ts_offset from GET verbatim', async () => {
+    mockWindowFind({
+      docs: [
+        {
+          object_id: 'bucket/obj-1',
+          timerange: '[0:0_10:0)',
+          ts_offset: '-100:0'
+        }
+      ]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()[0].ts_offset).toBe('-100:0');
+    await app.close();
+  });
+
+  it('omits ts_offset from GET when the stored segment has none', async () => {
+    mockWindowFind({
+      docs: [{ object_id: 'bucket/obj-1', timerange: '[0:0_10:0)' }]
+    });
+
+    const app = buildApp(listSegments);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/flows/flow-1/segments?timerange=[5:0_15:0)'
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()[0]).not.toHaveProperty('ts_offset');
     await app.close();
   });
 });

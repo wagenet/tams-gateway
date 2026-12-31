@@ -12,18 +12,10 @@ vi.mock('./performDeletion', () => ({
   __esModule: true,
   default: vi.fn(async () => ({ deleted: 0, deletedRange: null }))
 }));
-vi.mock('./reclaimObjects', () => ({
-  retryPendingReclaims: vi.fn(async () => {})
-}));
 
 import { deletionRequestsClient } from '../../db/client';
 import performDeletion from './performDeletion';
-import {
-  __processAll,
-  startDeletionWorker,
-  stopDeletionWorker
-} from './deletionWorker';
-import { retryPendingReclaims } from './reclaimObjects';
+import { __processAll } from './deletionWorker';
 import { DeletionRequestDoc } from '../../db/schemas/deletion-requests/DeletionRequest';
 
 const requests = deletionRequestsClient as unknown as {
@@ -69,21 +61,6 @@ beforeEach(() => {
 });
 
 describe('deletion worker', () => {
-  it('retries failed object deletes at once, then every minute', async () => {
-    vi.useFakeTimers();
-    try {
-      servePending([]);
-      startDeletionWorker();
-      await vi.advanceTimersByTimeAsync(50_000);
-      expect(retryPendingReclaims).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(15_000);
-      expect(retryPendingReclaims).toHaveBeenCalledTimes(2);
-    } finally {
-      stopDeletionWorker();
-      vi.useRealTimers();
-    }
-  });
-
   it('claims a created request, runs the delete, and marks it done', async () => {
     servePending([makeDoc({ status: 'created' })]);
 

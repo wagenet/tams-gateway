@@ -6,6 +6,10 @@ import { v4 as uuidv4 } from 'uuid';
 import createS3URL from '../../utils/createS3URL';
 import { stores } from '../../utils/stores';
 import httpError from '../../utils/http-error';
+import { DEFAULT_S3_PUT_URL_TTL } from '../../../config';
+import { allocationsClient } from '../../../db/client';
+import { buildAllocation } from '../../../db/schemas/allocations/Allocation';
+import withCouchRetry from '../../../db/withCouchRetry';
 
 const PostStorageErrorBody = Type.Intersect([
   ErrorResponse,
@@ -48,6 +52,25 @@ const opts = {
 const DEFAULT_LIMIT = 1;
 const DEFAULT_CONTENT_TYPE = 'video/mp2t';
 
+// Endpoint plugins read runtime config from the environment directly (same
+// pattern as createS3URL and getHlsPlaylist), so the PUT URL TTL is resolved
+// here rather than threaded through the API builder. 900s matches the SDK
+// default, so the lifetime is unchanged unless S3_PUT_URL_TTL is set (#129).
+const s3PutUrlTtl = (): number =>
+  process.env.S3_PUT_URL_TTL
+    ? Number(process.env.S3_PUT_URL_TTL)
+    : DEFAULT_S3_PUT_URL_TTL;
+
+// Map a media object's content type to a file extension so new object keys
+// (and therefore their presigned GET URLs) carry one. ffmpeg 8's HLS demuxer
+// rejects segment URIs without a known extension by default. Unknown content
+// types get no extension; object_id is opaque to clients (spec/schemas/
+// flow-storage.json) so this stays backwards compatible.
+const EXTENSION_BY_CONTENT_TYPE: Record<string, string> = {
+  'video/mp2t': '.ts',
+  'video/mp4': '.mp4'
+};
+
 // Allocate media objects in the pre-provisioned bucket (S3_BUCKET) and return
 // presigned PUT URLs. The bucket must already exist; the gateway never creates
 // buckets. object_id is `<bucket>/<key>` so the same value resolves to a GET
@@ -58,25 +81,47 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
     Reply: Static<typeof PostStorageReply | typeof PostStorageErrorBody>;
     Params: Static<typeof PostStorageParams>;
   }>('/flows/:id/storage', opts, async (request, reply) => {
+    const { id } = request.params;
     const bucket = process.env.S3_BUCKET as string;
     const { storage_id } = request.body;
-    const store = storage_id
-      ? stores().find((s) => s.id === storage_id)
-      : stores()[0];
+    const store =
+      storage_id === undefined
+        ? stores()[0]
+        : stores().find((s) => s.id === storage_id);
     if (!store) throw httpError(400, `Unknown storage_id "${storage_id}"`);
     const limit = request.body.limit ?? DEFAULT_LIMIT;
     const contentType = request.body.content_type ?? DEFAULT_CONTENT_TYPE;
 
+    const extension = EXTENSION_BY_CONTENT_TYPE[contentType] ?? '';
+
     const media_objects = [];
     for (let i = 0; i < limit; i++) {
-      const object_id = `${bucket}/${uuidv4()}`;
+      const object_id = `${bucket}/${uuidv4()}${extension}`;
       media_objects.push({
         object_id,
         put_url: {
-          url: await createS3URL('PUT', object_id, undefined, store),
+          url: await createS3URL(
+            'PUT',
+            object_id,
+            { expiresIn: s3PutUrlTtl() },
+            store
+          ),
           'content-type': contentType
         }
       });
+    }
+
+    // Record an allocation for each object this flow is now entitled to register
+    // as a segment (issue #126). One bulk request for the whole batch. The write
+    // must succeed before the URLs are handed out: without the record the client
+    // would upload and then be rejected at registration, so a failure here fails
+    // the allocation rather than returning unusable URLs.
+    if (media_objects.length > 0) {
+      const allocatedAt = Date.now();
+      const docs = media_objects.map((m) =>
+        buildAllocation(m.object_id, id, allocatedAt)
+      );
+      await withCouchRetry(() => allocationsClient.bulk({ docs }));
     }
 
     // Per the TAMS spec, allocated storage locations are returned with 201.

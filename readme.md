@@ -13,13 +13,13 @@
 ## Requirements
 
 Node.js >= 20 ( LTS )  
-A couchDB database (https://app.osaas.io/dashboard/service/apache-couchdb)  
-An S3 Storage (https://app.osaas.io/dashboard/service/minio-minio)
+A couchDB database (https://www.liivo.ai/service/apache-couchdb.html)  
+An S3 Storage (https://www.liivo.ai/service/minio-minio.html)
 
 ## Deploy on Open Source Cloud
 
 TAMS Gateway is available as a managed service on
-[Eyevinn Open Source Cloud](https://app.osaas.io/dashboard/service/eyevinn-tams-gateway),
+[Eyevinn Open Source Cloud](https://www.liivo.ai/service/eyevinn-tams-gateway.html),
 so you can run it without setting up a local environment.
 
 ### Option 1: One-click solution (recommended)
@@ -36,8 +36,8 @@ gateway and is the recommended path.
 If you prefer to provision the pieces yourself, the gateway needs two backing
 services, which you also run on Open Source Cloud:
 
-- A CouchDB database (https://app.osaas.io/dashboard/service/apache-couchdb) for the segment index.
-- An S3-compatible bucket on MinIO (https://app.osaas.io/dashboard/service/minio-minio) for the media segments. The `S3_BUCKET` must already exist.
+- A CouchDB database (https://www.liivo.ai/service/apache-couchdb.html) for the segment index.
+- An S3-compatible bucket on MinIO (https://www.liivo.ai/service/minio-minio.html) for the media segments. The `S3_BUCKET` must already exist.
 
 Create those two first, then deploy the gateway and point it at them with the
 same environment variables shown below. When the gateway runs behind the OSC
@@ -74,18 +74,84 @@ To use a second S3-compatible store beside the default one, set
 bucket named `S3_BUCKET` must exist there too. Allocate in it by passing its
 `storage_id` (see `/service/storage-backends`) to `POST /flows/{id}/storage`.
 Segments list one `get_urls` entry per store, the default store first; an object
-may be in only one of them, so try them in order. Deletes go to both, and a
-delete that a store fails is retried every minute. HLS output uses the default
-store only.
+may be in only one of them, so try them in order. Deletes go to both. HLS output
+uses the default store only.
 
 Optional variables: `PORT` (default `8000`), `AWS_REGION` (default
 `eu-north-1`), `CORS_ORIGIN` (comma-separated allowlist), `LOG_LEVEL`,
 `ENABLE_UI` (default `true`, serves the inspector UI at `/ui`), `HLS_URL_TTL`
 (default `21600`, presigned segment-URL lifetime in seconds for HLS output),
+`S3_PUT_URL_TTL` (default `900`, presigned PUT-URL lifetime in seconds for storage
+allocated by `POST /flows/{id}/storage`; raise it for writers that may stay offline
+longer than 15 minutes before finishing an upload),
 `LIVE_RECENCY_WINDOW` (default `30`, seconds within which the latest segment marks
 a flow live), `LIVE_WINDOW_SEC` (default `300`, span in seconds of the live
 HLS playlist DVR window ending at the live edge) and `WEBHOOK_TIMEOUT_MS` (default
 `5000`, per-webhook delivery timeout in milliseconds for outbound event POSTs).
+
+### Background workers
+
+The gateway runs two in-process background workers, started at startup and
+stopped on shutdown. They coordinate across instances through CouchDB leases, so
+it is safe to run several gateway instances.
+
+- **Deletion worker** drains asynchronous Flow Delete Requests (the `202` from
+  `DELETE /flows/{id}` and `DELETE /flows/{id}/segments`) to completion
+  server-side. Tunables: `DELETION_WORKER_POLL_MS` (default `2000`, idle poll
+  interval), `DELETION_WORKER_LEASE_MS` (default `30000`, per-request lease
+  duration) and `DELETION_WORKER_LEASE_RENEW_MS` (default `10000`, lease renewal
+  interval while a deletion runs).
+- **Allocation GC worker** garbage collects Media Objects that were allocated by
+  `POST /flows/{id}/storage` but never registered as Flow Segments, so
+  allocated-but-unregistered objects do not leak. It sweeps for allocation
+  records older than the advertised `min_object_timeout` plus one sweep interval
+  and reclaims each object no surviving segment references. Each sweep first
+  retries the objects a store failed to delete, whichever worker deleted them;
+  their ids are kept in the `pending_reclaims` database. Tunables:
+  `ALLOCATION_GC_POLL_MS` (default `300000`, sweep interval) and
+  `ALLOCATION_GC_LEASE_MS` (default equals the sweep interval, sweep lease
+  duration).
+
+HTTP server timeouts (milliseconds): `KEEP_ALIVE_TIMEOUT_MS` (default `65000`,
+how long an idle keep-alive connection is held open; Node's own default of 5 s is
+shorter than typical ingress idle timeouts, which makes clients reuse sockets the
+gateway has already closed), `REQUEST_TIMEOUT_MS` (default `300000`, time allowed
+to receive a whole request, `0` disables) and `CONNECTION_TIMEOUT_MS` (default
+`0`, socket inactivity timeout, `0` disables). The gateway keeps Node's
+`headersTimeout` above `KEEP_ALIVE_TIMEOUT_MS` as Node requires.
+
+Long-poll for new segments (gateway extension, not part of the TAMS spec):
+`GET /flows/{id}/segments?wait_ms=<ms>&newer_than=<sec>:<nanosec>` answers like
+a plain listing, but when the flow has no segment ending after `newer_than` (a
+TAI timestamp, the format used in timeranges) it holds the request until a
+segment is registered for that flow or `wait_ms` elapses, so a live reader sees a
+new segment the moment it is registered instead of up to one poll interval later.
+On timeout it answers with the current result. Without both parameters, or when
+something newer already exists, it answers immediately. Example:
+`GET /flows/<flow-id>/segments?timerange=[1700000000:0_&wait_ms=20000&newer_than=1700000012:0`.
+Settings: `LONG_POLL_MAX_WAIT_MS` (default `25000`, a larger `wait_ms` is clamped
+to it; keep it below your ingress idle timeout and `KEEP_ALIVE_TIMEOUT_MS`, `0`
+disables the feature), `LONG_POLL_MAX_WAITERS` (default `1000`, requests held at
+once) and `LONG_POLL_MAX_WAITERS_PER_FLOW` (default `200`). A request over a cap
+is answered immediately as if `wait_ms` was absent. The held time is reported as
+`held` in `Server-Timing` and the timing log. Held requests live in memory, and a
+held reader is woken both by a segment registered through this instance and, across
+instances, by the segments changes feed (see below), so a reader held on one
+instance is woken no matter which instance stored the segment.
+
+Live edge in memory: the gateway keeps each flow's newest 64 segments in memory
+and answers `GET /flows/{id}/segments?reverse_order=true&limit=<n>` (no
+`timerange`, no `page`, `limit` below 64) and the long-poll's "is there something
+newer" check from there, so a live reader does not wait for CouchDB's index to
+take in the writes of a busy flow. A flow's entry is filled by a normal read,
+updated by every segment registered through this instance, and kept in step with
+the other instances by following the segments `_changes` feed: a segment
+registered or deleted through any instance reaches every instance's live edge, so
+several instances behind one address give the same answers as one. When the feed
+is not connected or has fallen behind, the read bypasses the live edge and goes to
+CouchDB, so answers stay correct and only slower; any other listing always goes to
+CouchDB. `SEGMENT_LIVE_CACHE=false` turns the live edge off (default on), which
+also stops following the feed. The step shows as `memory` in `Server-Timing`.
 
 If you are using the couchDB and Minio services from OSC then this file will look like:
 
@@ -97,6 +163,12 @@ S3_ENDPOINT_URL=<LINK TO OSC MINIO SERVICES>
 AWS_ACCESS_KEY_ID=<RootUSer> //Set when creating OSC Minio Service
 AWS_SECRET_ACCESS_KEY=<RootPassword> //Set when creating OSC Minio Service
 ```
+
+Inside OSC, use the CouchDB instance's cluster-internal address (shown on the
+instance's page) as `DB_URL` instead of its public one, so database traffic skips
+the ingress. Keep `S3_ENDPOINT_URL` public: the gateway puts it in the download
+and upload links it hands to clients, and they reach storage from outside. The
+start-up log prints the database address with the user name and password masked.
 
 To start TAMS-Gateway
 
@@ -156,6 +228,15 @@ Segments are time-addressed using the TAMS timerange format
 gateway creates the required CouchDB databases and the segment index
 automatically.
 
+`POST /flows/{id}/storage` records an allocation for every Media Object it hands
+a presigned PUT URL for in a dedicated `allocations` database (keyed by
+`object_id`). `POST /flows/{id}/segments` then only registers an object this flow
+was allocated, or one already registered as a segment in another flow (allowed
+cross-flow reuse); the allocation record is removed when the object is
+registered. Objects allocated just before an upgrade to this behaviour have no
+record, so for a short cutover window after the `allocations` database is first
+created a record-less, never-registered object is still accepted.
+
 `GET /flows/{id}/segments` is paged: pass `limit` to cap the page size, and follow
 the `Link: <...>; rel="next"` response header (or pass the `X-Paging-NextKey` value
 back as the `page` query parameter) to read the next page. Responses also carry
@@ -197,6 +278,13 @@ Only MPEG-TS (H.264/AAC) flows are playable; others return `415`. Browser playba
 also needs a CORS policy on the object store allowing `GET` + `Range` from the
 player origin.
 
+New object keys carry a file extension derived from the content type
+(`video/mp2t` becomes `.ts`, `video/mp4` becomes `.mp4`), so segment URIs in
+`output.m3u8` are directly playable by ffmpeg 8. Objects written before this
+change have no extension; ffmpeg 8's HLS demuxer rejects such segment URIs by
+default, so read those playlists with `-extension_picky 0`. Existing objects are
+not migrated. hls.js is unaffected.
+
 ## Webhooks (event notifications)
 
 The gateway can notify external services of changes via webhooks (TAMS event
@@ -223,8 +311,24 @@ any `GET`. Whether webhooks are supported is advertised in
 
 Delivery is best-effort with a per-webhook timeout (`WEBHOOK_TIMEOUT_MS`); a slow
 or failing subscriber never blocks or fails the API request that triggered the
-event. As a basic SSRF mitigation, delivery to non-HTTP(S) URLs and the cloud
+event. `flows/segments_added` is sent after the segment POST has been answered.
+The list of active webhooks is cached in memory for `WEBHOOK_CACHE_TTL_MS`
+(default `5000`, `0` disables the cache) and the cache is cleared whenever a
+webhook is created, updated or deleted through the API; a change made by another
+gateway instance or directly in the database takes effect within the TTL. As a
+basic SSRF mitigation, delivery to non-HTTP(S) URLs and the cloud
 metadata address is refused.
+
+## Request timing
+
+`POST /flows/{id}/segments` and `GET /flows/{id}/segments` report where the time
+went in a `Server-Timing` response header and in one structured log line per
+request (`timingMs`). Steps: `bulk` and `revs` (rev lookup, only on a re-post) for
+POST, `window`, `find` and `sign` for GET. The POST log line also carries
+`webhooks`, which runs after the reply. Each registered segment document stores a
+`registered_at` epoch-millisecond write time (internal, never returned by the
+API); the GET log line reports `newestSegmentAgeMs`, the age of the newest
+returned segment, to measure how soon a segment becomes visible.
 
 ## Inspector UI
 
@@ -271,10 +375,20 @@ logs a warning at startup when it runs with `NODE_ENV=production` and no
 | -------------------- | ------------------------------ |
 | `pnpm dev`           | Start in watch mode            |
 | `pnpm start`         | Start the server               |
+| `pnpm run migrate`   | Run one-off data migrations    |
 | `pnpm test`          | Run the test suite (Vitest)    |
 | `pnpm run lint`      | Lint with ESLint               |
 | `pnpm run pretty`    | Check formatting with Prettier |
 | `pnpm run typecheck` | Type-check with TypeScript     |
+
+### Upgrading
+
+After upgrading, run `pnpm run migrate` with the server's database environment.
+It applies pending data migrations; rerunning is safe.
+
+Migrations:
+
+- Segment keys: fixes timerange matching for segments with `(` or `]` bounds.
 
 ## Additional Resources
 
@@ -310,7 +424,7 @@ Read our blogs and articles here:
 
 - [Developer blogs](https://dev.to/video)
 - [Medium](https://eyevinntechnology.medium.com)
-- [OSC](https://www.osaas.io)
+- [OSC](https://www.liivo.ai/)
 - [LinkedIn](https://www.linkedin.com/company/eyevinn/)
 
 Want to know more about Eyevinn, contact us at info@eyevinn.se!

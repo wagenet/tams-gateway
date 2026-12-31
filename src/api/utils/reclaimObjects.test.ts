@@ -184,8 +184,7 @@ describe('objects a store fails to delete', () => {
   beforeEach(() => {
     process.env.S3_BUCKET = 'b';
     vi.clearAllMocks();
-    view.mockReset();
-    view.mockResolvedValue({ rows: [] });
+    mockReferenced({});
   });
 
   it('logs one line for objects that fail alike', async () => {
@@ -237,7 +236,7 @@ describe('objects a store fails to delete', () => {
 
   it('does not delete an object that is in use again, and forgets it', async () => {
     failing();
-    view.mockResolvedValue({ rows: [{ key: ['b/1'] }] });
+    mockReferenced({ 'b/1': 1 });
     pending.list.mockResolvedValue({ rows: [row('b/1')] });
     await retryPendingReclaims();
     expect(s3Delete).not.toHaveBeenCalled();
@@ -253,6 +252,19 @@ describe('objects a store fails to delete', () => {
     await retryPendingReclaims();
     expect(pending.list).toHaveBeenCalledTimes(1);
     expect(pending.bulk).not.toHaveBeenCalled();
+  });
+
+  it('survives two instances retrying at once', async () => {
+    failing();
+    pending.list.mockResolvedValue({ rows: [row('b/1')] });
+    // The slower one finds the document gone: a per-document conflict.
+    pending.bulk
+      .mockResolvedValueOnce([{ id: 'b/1' }])
+      .mockResolvedValueOnce([{ id: 'b/1', error: 'conflict' }]);
+    await Promise.all([retryPendingReclaims(), retryPendingReclaims()]);
+    for (const [{ docs }] of pending.bulk.mock.calls) {
+      expect(docs).toEqual([{ _id: 'b/1', _rev: '1-b/1', _deleted: true }]);
+    }
   });
 
   it('works through every page', async () => {

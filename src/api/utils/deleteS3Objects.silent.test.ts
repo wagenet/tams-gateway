@@ -35,8 +35,17 @@ afterEach(() => {
   }
 });
 
-// The real S3 client: the time limit is its own.
-it('reports the objects of a store that never answers as failed', async () => {
+// The real S3 client, so that the limit is shown to cut its requests.
+it.each<[string, RequestListener]>([
+  ['never answers', () => {}],
+  [
+    'stalls partway through its answer',
+    (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/xml' });
+      res.write('<DeleteResult><Deleted>');
+    }
+  ]
+])('reports the objects of a store that %s as failed', async (_, stalled) => {
   const deleted = vi.fn();
   vi.stubEnv('AWS_ACCESS_KEY_ID', 'test');
   vi.stubEnv('AWS_SECRET_ACCESS_KEY', 'test');
@@ -52,7 +61,7 @@ it('reports the objects of a store that never answers as failed', async () => {
       })
     )
   );
-  vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', await listen(createServer(() => {})));
+  vi.stubEnv('S3_SECONDARY_ENDPOINT_URL', await listen(createServer(stalled)));
   vi.stubEnv('S3_SECONDARY_ACCESS_KEY_ID', 'test');
   vi.stubEnv('S3_SECONDARY_SECRET_ACCESS_KEY', 'test');
 

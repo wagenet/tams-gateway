@@ -3,7 +3,8 @@
 // A media object can be referenced by Flow Segments in more than one Flow (see
 // the TAMS Object schema's `referenced_by_flows`). After deleting some segments,
 // only the objects that no remaining (non-deleted) segment references may be
-// removed from the store. Shared by deleteFlow and deleteSegments.
+// removed from the store. Shared by deleteFlow and deleteSegments. The allocation
+// GC worker deletes its objects through here too, and retries the failed ones.
 
 import { pendingReclaimsClient, segmentsClient } from '../../db/client';
 import { SEGMENTS_OBJECT_INDEX } from '../../db/indexes';
@@ -77,14 +78,13 @@ const findUnreferencedObjects = async (
   return unreferenced;
 };
 
-// Delete the subset of the given object_ids that no remaining segment
-// references. Returns the ones some store failed to delete.
-const reclaim = async (objectIds: string[]): Promise<Set<string>> => {
-  const unreferenced = await findUnreferencedObjects(objectIds);
-  if (unreferenced.length === 0) return new Set();
-  const { errors } = await deleteS3Objects(unreferenced);
-  // One line per cause: a store that is down fails every object alike, and
-  // pending ones fail again every minute.
+// Delete the given objects from the store, without checking for references.
+// Returns the ones some store failed to delete. Logs one line per cause: a store
+// that is down fails every object alike, and pending ones fail again on every
+// retry.
+const deleteObjects = async (objectIds: string[]): Promise<Set<string>> => {
+  if (objectIds.length === 0) return new Set();
+  const { errors } = await deleteS3Objects(objectIds);
   const byMessage = new Map<string, string[]>();
   for (const { message, object_id } of errors) {
     const ids = byMessage.get(message);
@@ -99,31 +99,46 @@ const reclaim = async (objectIds: string[]): Promise<Set<string>> => {
   return new Set(errors.map((error) => error.object_id));
 };
 
-// Reclaim after the segment docs are deleted, so the just-deleted segments do
-// not count as references. A store that fails does not fail the request: with
-// the docs gone nothing else names the object, so its id is kept in
-// pending_reclaims for retryPendingReclaims. Only objects in S3_BUCKET are kept:
-// a segment can be registered with any object_id, and one the gateway did not
-// allocate may never be deletable.
+// Delete objects the caller knows to be unreferenced, and keep the ids of those
+// a store failed to delete in pending_reclaims for retryPendingReclaims, as
+// nothing else names them any more. Only objects in S3_BUCKET are kept: a
+// segment stored before registration was gated on allocations can name any
+// object_id, and one the gateway did not allocate may never be deletable.
+// Returns whether every object was deleted.
+export const deleteObjectsOrRetryLater = async (
+  objectIds: string[]
+): Promise<boolean> => {
+  const failed = await deleteObjects(objectIds);
+  const ownPrefix = `${process.env.S3_BUCKET}/`;
+  const kept = [...failed].filter(
+    (id) => id.startsWith(ownPrefix) && id !== ownPrefix
+  );
+  if (kept.length > 0) {
+    // An id that is already pending comes back as a per-document conflict.
+    await withCouchRetry(() =>
+      pendingReclaimsClient.bulk({ docs: kept.map((_id) => ({ _id })) })
+    );
+  }
+  return failed.size === 0;
+};
+
+// Delete the subset of the given object_ids that no remaining segment
+// references. Call after the segment docs are deleted so the just-deleted
+// segments do not count as references. A store that fails to delete an object
+// does not fail the request; the object is kept to be retried.
 export const reclaimUnreferencedObjects = async (
   objectIds: string[]
 ): Promise<void> => {
   const candidates = [...new Set(objectIds.filter(Boolean))];
   if (candidates.length === 0) return;
-  const ownPrefix = `${process.env.S3_BUCKET}/`;
-  const failed = [...(await reclaim(candidates))].filter(
-    (id) => id.startsWith(ownPrefix) && id !== ownPrefix
-  );
-  if (failed.length === 0) return;
-  // An id that is already pending comes back as a per-document conflict.
-  await withCouchRetry(() =>
-    pendingReclaimsClient.bulk({ docs: failed.map((_id) => ({ _id })) })
-  );
+  await deleteObjectsOrRetryLater(await findUnreferencedObjects(candidates));
 };
 
 // Try every pending object again, checking its references afresh, and forget
 // the ones that are gone or in use again. Stops at a page where every delete
-// fails, which is what an unreachable store looks like.
+// fails, which is what an unreachable store looks like. Called by the
+// allocation GC worker under its sweep lease; two passes at once are harmless,
+// as deleting an object twice is and the documents are deleted by _rev.
 export const retryPendingReclaims = async (): Promise<void> => {
   let startkey: string | undefined;
   for (;;) {
@@ -135,7 +150,9 @@ export const retryPendingReclaims = async (): Promise<void> => {
     );
     const rows = page.rows.slice(0, RECLAIM_BATCH);
     if (rows.length === 0) return;
-    const failed = await reclaim(rows.map((row) => row.id));
+    const failed = await deleteObjects(
+      await findUnreferencedObjects(rows.map((row) => row.id))
+    );
     const settled = rows.filter((row) => !failed.has(row.id));
     if (settled.length === 0) return;
     await withCouchRetry(() =>

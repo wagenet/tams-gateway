@@ -4,11 +4,11 @@ import { OverlapBounds } from './timerange';
 
 // Where the segments overlapping a timerange begin in a flow.
 //
-// `empty` means no segment of the flow can overlap the window (none ends after
-// its start, or the first that does starts after its end), so the main query can
-// be skipped. Otherwise `lowerTsStart` is the smallest ts_start that can belong
-// to an overlapping segment, or null when the window has no start (an open or
-// eternity start needs no lower bound).
+// `empty` means no segment of the flow can overlap the window (the window is
+// empty, no segment ends after its start, or the first that does starts after
+// its end), so the main query can be skipped. Otherwise `lowerTsStart` is the
+// smallest ts_start that can belong to an overlapping segment, or null when the
+// window has no start (an open or eternity start needs no lower bound).
 export type WindowStart =
   | { empty: true }
   | { empty: false; lowerTsStart: string | null };
@@ -34,6 +34,9 @@ export const findWindowStart = async (
   flowId: string,
   bounds: OverlapBounds
 ): Promise<WindowStart> => {
+  if (bounds.empty) {
+    return { empty: true };
+  }
   if (bounds.endAbove === null) {
     return { empty: false, lowerTsStart: null };
   }
@@ -60,14 +63,11 @@ export const findWindowStart = async (
 // Whether a ts_start condition can match nothing because its lower bound is past
 // an upper one. Such a condition must not reach CouchDB, which then drops the
 // index range, including flow_id, and reads every segment in the database.
-//
-// A page cursor is client input. One that is not a number is left to CouchDB,
-// whose string order differs from JavaScript's.
 export const isEmptyRange = (
   tsStart: Record<string, string> | undefined
 ): boolean => {
   const { $gte, $lt, $lte } = tsStart ?? {};
-  if ($gte === undefined || !/^\d+$/.test($gte)) {
+  if ($gte === undefined) {
     return false;
   }
   return (

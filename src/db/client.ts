@@ -6,7 +6,13 @@ import { DBSource } from './schemas/sources/Source';
 import { DBSegment } from './schemas/segments/Segments';
 import { DBWebhook } from './schemas/webhooks/Webhook';
 import { DBDeletionRequest } from './schemas/deletion-requests/DeletionRequest';
+import {
+  AllocationDoc,
+  buildCutoverMarker,
+  CUTOVER_MARKER_ID
+} from './schemas/allocations/Allocation';
 import { SEGMENTS_OBJECT_INDEX, SEGMENTS_TS_END_INDEX } from './indexes';
+import { redactUrl } from '../utils/redactUrl';
 
 const url = new URL(process.env.DB_URL || 'http://localhost:8000');
 url.username = process.env.DB_USERNAME || '';
@@ -21,6 +27,12 @@ const webhooksClient: DocumentScope<Static<typeof DBWebhook>> =
   client.use('webhooks');
 const deletionRequestsClient: DocumentScope<Static<typeof DBDeletionRequest>> =
   client.use('flow_delete_requests');
+// Allocation records (one per allocated Media Object, keyed by object_id) plus
+// the single cutover marker. Backs the registration guard in postSegments that
+// rejects segments referencing objects the gateway never allocated for the flow
+// (issue #126).
+const allocationsClient: DocumentScope<Static<typeof AllocationDoc>> =
+  client.use('allocations');
 // Media objects a store failed to delete, one document per object with the
 // object_id as its _id. See api/utils/reclaimObjects.ts.
 const pendingReclaimsClient: DocumentScope<object> =
@@ -40,6 +52,17 @@ export const SEGMENTS_INDEX = {
 export const FLOWS_SOURCE_INDEX = {
   ddoc: 'flows-source-index',
   name: 'source-id'
+};
+
+// Mango index backing the allocation GC worker's sweep: it selects expired
+// allocation records (selector { allocated_at: { $lte: threshold } }) to
+// reclaim. Only documents that carry allocated_at are indexed, so the cutover
+// marker and the GC lease (neither has the field) are never returned. Without
+// this index that sweep is a full scan of the allocations database every 5
+// minutes.
+export const ALLOCATIONS_ALLOCATED_AT_INDEX = {
+  ddoc: 'allocations-allocated-at-index',
+  name: 'allocated-at'
 };
 
 // Mango index backing the deletion worker's status scan: it polls for
@@ -65,11 +88,26 @@ const createDbIfMissing = async (name: string) => {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Write the cutover marker once, the first time the allocations database comes
+// into existence. create-if-absent: a 409 conflict means the marker is already
+// there (a restart, or another instance won a startup race), so the original
+// created_at is kept and never reset. See the CutoverMarker doc comment.
+const ensureCutoverMarker = async () => {
+  try {
+    await allocationsClient.insert(buildCutoverMarker(Date.now()));
+    Logger.black(`Wrote allocations cutover marker (${CUTOVER_MARKER_ID})`);
+  } catch (e: unknown) {
+    if ((e as { statusCode?: number }).statusCode !== 409) {
+      throw e;
+    }
+  }
+};
+
 // Idempotently ensure databases and indexes exist. Run once at startup so the
 // gateway works against a fresh CouchDB and stays stateless. Retries with a
 // fixed backoff so the gateway tolerates CouchDB coming up after it does.
 export const initDatabases = async (retries = 5, delayMs = 2000) => {
-  Logger.black('Database: ' + url.toString());
+  Logger.black('Database: ' + redactUrl(url));
   for (let attempt = 1; ; attempt++) {
     try {
       await createDbIfMissing('flows');
@@ -77,7 +115,9 @@ export const initDatabases = async (retries = 5, delayMs = 2000) => {
       await createDbIfMissing('segments');
       await createDbIfMissing('webhooks');
       await createDbIfMissing('flow_delete_requests');
+      await createDbIfMissing('allocations');
       await createDbIfMissing('pending_reclaims');
+      await ensureCutoverMarker();
 
       await segmentsClient.createIndex({
         index: { fields: ['flow_id', 'ts_start'] },
@@ -109,6 +149,12 @@ export const initDatabases = async (retries = 5, delayMs = 2000) => {
         name: DELETION_REQUESTS_STATUS_INDEX.name,
         type: 'json'
       });
+      await allocationsClient.createIndex({
+        index: { fields: ['allocated_at'] },
+        ddoc: ALLOCATIONS_ALLOCATED_AT_INDEX.ddoc,
+        name: ALLOCATIONS_ALLOCATED_AT_INDEX.name,
+        type: 'json'
+      });
       return;
     } catch (e) {
       if (attempt >= retries) {
@@ -129,5 +175,6 @@ export {
   segmentsClient,
   webhooksClient,
   deletionRequestsClient,
+  allocationsClient,
   pendingReclaimsClient
 };
