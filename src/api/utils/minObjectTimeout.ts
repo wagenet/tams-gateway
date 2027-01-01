@@ -6,7 +6,7 @@
 // registration cutover window (postSegments.ts) both derive their grace from the
 // same value, so the advertised contract and the enforcement never drift apart.
 
-import { DEFAULT_S3_PUT_URL_TTL } from '../../config';
+import { resolveS3PutUrlTtlSec } from '../../config';
 
 // A positive whole number of seconds from the environment, or the default when
 // unset or empty. Anything else stops the gateway: a typo that fell back to the
@@ -39,17 +39,30 @@ export const MULTIPART_UPLOAD_WINDOW_SEC = envSeconds(
   12 * 60 * 60
 );
 
-// How long an allocation record lives before its object may be reclaimed, in
-// seconds. A client may hold the presigned PUT URL for S3_PUT_URL_TTL, and still
-// has the advertised timeout to register once the upload ends.
-export const allocationGraceSec = (): number => {
-  // An empty value means unset, as it does where the URL is signed.
-  const configured = Number(
-    process.env.S3_PUT_URL_TTL || DEFAULT_S3_PUT_URL_TTL
-  );
-  const putUrlTtl =
-    Number.isFinite(configured) && configured >= 0
-      ? configured
-      : DEFAULT_S3_PUT_URL_TTL;
-  return Math.max(putUrlTtl, GC_SWEEP_INTERVAL_SEC) + MIN_OBJECT_TIMEOUT_SEC;
-};
+// Grace before an allocated-but-unregistered object is eligible for GC, in
+// seconds, and the matching post-upgrade cutover window used by postSegments.
+// The object must outlive the PUT URL it was handed: a writer may hold a
+// presigned PUT URL for its full S3_PUT_URL_TTL before uploading, and a sweep
+// may land a whole interval after the URL expires, so the object is kept until
+// the URL has certainly expired (plus one more sweep in which a late upload could
+// still register). Counting the grace from the end of the URL, not its start,
+// closes issue #175, where the default 900s URL outlived the allocation record.
+//
+// Using the same S3_PUT_URL_TTL resolver as the signing path (postStorage, via
+// resolveS3PutUrlTtlSec) guarantees the grace covers the URL actually issued,
+// including when the TTL is configured, empty, or invalid. Defaults give
+// max(900, 300) + 300 = 1200s; a TTL of 300 or less floors at 600s, so the grace
+// never shrinks below the advertised min_object_timeout plus one sweep. The
+// advertised GET /service values (min_object_timeout, min_presigned_url_timeout)
+// do not change: this is an internal grace only.
+//
+// Trade-off: a large S3_PUT_URL_TTL also delays reclaiming genuinely abandoned
+// objects by the same amount. That is inherent; reclaiming earlier would recreate
+// issue #175 by garbage collecting an object while its PUT URL is still valid.
+export const graceSec = (): number =>
+  Math.max(resolveS3PutUrlTtlSec(), GC_SWEEP_INTERVAL_SEC) +
+  MIN_OBJECT_TIMEOUT_SEC;
+
+// The grace in milliseconds, computed per call so a per-request S3_PUT_URL_TTL
+// change is picked up without a restart.
+export const graceMs = (): number => graceSec() * 1000;

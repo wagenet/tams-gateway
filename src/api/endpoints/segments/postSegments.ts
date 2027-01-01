@@ -14,7 +14,7 @@ import { notifySegments } from '../../utils/segmentNotifier';
 import { StepTimer } from '../../utils/stepTimer';
 import { drainPending, trackPending } from '../../utils/pendingWork';
 import {
-  allocationGraceSec,
+  graceMs,
   MULTIPART_UPLOAD_WINDOW_SEC
 } from '../../utils/minObjectTimeout';
 import Logger from '../../../utils/Logger';
@@ -27,7 +27,7 @@ const SHUTDOWN_WEBHOOK_WAIT_MS = 5000;
 // allocated just before the upgrade still register. The window is as long as an
 // allocation record lives, or the time an upload in parts may take if longer.
 const cutoverWindowMs = (): number =>
-  Math.max(allocationGraceSec(), MULTIPART_UPLOAD_WINDOW_SEC) * 1000;
+  Math.max(graceMs(), MULTIPART_UPLOAD_WINDOW_SEC * 1000);
 
 // Outcome of the allocation guard for one request. `rejected` maps an object_id
 // to the reason it may not be registered for this flow; every prepared segment
