@@ -112,7 +112,17 @@ const postStorage: FastifyPluginCallback = (fastify, _, next) => {
       const docs = media_objects.map((m) =>
         buildAllocation(m.object_id, id, allocatedAt)
       );
-      await withCouchRetry(() => allocationsClient.bulk({ docs }));
+      const results = await withCouchRetry(() =>
+        allocationsClient.bulk({ docs })
+      );
+      // bulk resolves when a single document was refused.
+      const failed = results.find((r) => r.error);
+      if (failed) {
+        throw httpError(
+          502,
+          `failed to record the allocation: ${failed.reason ?? failed.error}`
+        );
+      }
     }
 
     // Per the TAMS spec, allocated storage locations are returned with 201.

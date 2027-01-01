@@ -218,7 +218,7 @@ const multipart: FastifyPluginCallback = (fastify, _, next) => {
       if (!UploadId)
         throw httpError(502, `store ${store.id}: gave no upload id`);
       // Without this record no flow could register the object.
-      await withCouchRetry(() =>
+      const [recorded] = await withCouchRetry(() =>
         allocationsClient.bulk({
           docs: [
             buildAllocation(object_id, request.params.id, windowEnd(), {
@@ -227,6 +227,13 @@ const multipart: FastifyPluginCallback = (fastify, _, next) => {
           ]
         })
       );
+      // bulk resolves when a single document was refused.
+      if (recorded?.error) {
+        throw httpError(
+          502,
+          `failed to record the allocation: ${recorded.reason ?? recorded.error}`
+        );
+      }
       reply.code(201).send({
         object_id,
         upload_id: UploadId,

@@ -231,6 +231,21 @@ describe('postStorage', () => {
     await app.close();
   });
 
+  it('hands out no URL when a record was not written', async () => {
+    allocBulk.mockResolvedValueOnce([
+      { id: 'x', error: 'forbidden', reason: 'read only' }
+    ]);
+    const app = build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/flows/flow-7/storage',
+      payload: {}
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.json().media_objects).toBeUndefined();
+    await app.close();
+  });
+
   it('writes no allocation record when limit is 0', async () => {
     const app = build();
     const res = await app.inject({
