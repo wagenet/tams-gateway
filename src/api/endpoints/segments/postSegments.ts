@@ -13,17 +13,19 @@ import { recordSegments } from '../../utils/liveEdge';
 import { notifySegments } from '../../utils/segmentNotifier';
 import { StepTimer } from '../../utils/stepTimer';
 import { drainPending, trackPending } from '../../utils/pendingWork';
-import { allocationGraceSec } from '../../utils/minObjectTimeout';
+import { graceMs } from '../../utils/minObjectTimeout';
 import Logger from '../../../utils/Logger';
 
 // Longest shutdown waits for in-flight webhook deliveries.
 const SHUTDOWN_WEBHOOK_WAIT_MS = 5000;
 
-// An object with no allocation record and no existing registration is accepted
-// only while now is within the cutover window of the cutover marker, so objects
-// allocated just before the upgrade still register. The window is as long as an
-// allocation record lives.
-const cutoverWindowMs = (): number => allocationGraceSec() * 1000;
+// Cutover window inputs (issue #126, triage point 1). An object with no
+// allocation record and no existing registration is accepted only while now is
+// within graceMs() of the cutover marker, so objects allocated just before the
+// upgrade still register. The window is exactly the GC worker's grace
+// (minObjectTimeout.ts), reusing the same S3_PUT_URL_TTL resolver as the signing
+// path, so the two can never drift and an object is never rejected here while the
+// GC worker would still keep it (issue #175).
 
 // Outcome of the allocation guard for one request. `rejected` maps an object_id
 // to the reason it may not be registered for this flow; every prepared segment
@@ -244,7 +246,7 @@ const runAllocationGuard = async (
   // fails closed (reject).
   const createdAt = await cutoverCreatedAt();
   const withinCutover =
-    createdAt !== undefined && Date.now() < createdAt + cutoverWindowMs();
+    createdAt !== undefined && Date.now() < createdAt + graceMs();
   for (const objectId of unknown) {
     if (withinCutover && !removed.has(objectId)) {
       Logger.yellow(
